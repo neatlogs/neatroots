@@ -87,16 +87,17 @@ const ROW_BYTES = `octet_length(s.attributes) + octet_length(s.events) + octet_l
 
 /**
  * The oldest unpinned runs whose share of storedBytes() adds up to `excess`, sized `chunk` runs at a
- * time. A run's span rows are scaled to the database's share of `stored` (which also holds the
+ * time. Runs with no open findings come first: a run that raised something is evicted only once the
+ * clean runs cannot free the excess on their own. A run's span rows are scaled to the database's share of `stored` (which also holds the
  * search index and table overhead). Blobs are shared between runs, so a blob counts only toward the
- * run whose deletion actually frees it: the newest run that references it, and never one a pinned run
+ * run whose deletion actually frees it: the last run in this order that references it, and never one a pinned run
  * still uses. Returns at least one run while any unpinned run exists.
  *
  * `indexByRun`: the search index's run ids are filled in (span_fts_ids), so a chunk's indexed text
  * is read by rowid; otherwise (the first start after an update) the whole index is read once.
  */
 export function* oldestRunsCovering(db: Database.Database, blobs: BlobStore, indexByRun: boolean, excess: number, stored: number, chunk = 100): Steps<string[]> {
-  const rows = (db.prepare("SELECT trace_id AS t, pinned FROM runs ORDER BY COALESCE(ended_ms, received_ms) ASC").all() as { t: string; pinned: number }[]).map((r) => ({ ...r, w: 0, b: null as string | null }));
+  const rows = (db.prepare("SELECT trace_id AS t, pinned FROM runs ORDER BY (open_finding_count > 0) ASC, COALESCE(ended_ms, received_ms) ASC").all() as { t: string; pinned: number }[]).map((r) => ({ ...r, w: 0, b: null as string | null }));
   const at = new Map(rows.map((r, i) => [r.t, i]));
   const sized = db.prepare(`SELECT s.trace_id AS t, COALESCE(SUM(${ROW_BYTES}), 0) AS w, group_concat(s.blobs, '') AS b FROM spans s WHERE s.trace_id IN (SELECT value FROM json_each(?)) GROUP BY s.trace_id`);
   // A big value lives in a blob file but its text is also in the search index, so the indexed
