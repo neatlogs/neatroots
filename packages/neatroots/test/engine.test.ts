@@ -246,10 +246,10 @@ rule:
     const guidance = span({ traceId: t, parent: root, name: "neatroots.guidance", kind: "workflow" });
     const marker = markerSpan(t, root);
     tb.roots.ingest([batch([corrected, guidance, marker])]);
+    const incremental = (tb.roots.engine as any).live.get(t).snapshot;
 
     const finding = await until(() => tb.roots.store.findingsForTrace(t).find((f) => f.check_id === "corrected-output"));
     await tb.roots.engine!.waitIdle(t, 5000);
-    const incremental = (tb.roots.engine as any).live.get(t).snapshot;
     const reloaded = loadTrace(tb.roots.store, t);
     expect(incremental.spans).toEqual(reloaded.spans);
     expect(incremental.spans.map((s: { id: string }) => s.id)).not.toContain(guidance.spanId);

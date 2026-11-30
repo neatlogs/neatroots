@@ -122,7 +122,7 @@ function estimateSnapshotBytes(snapshot: TraceSnapshot, limit: number): number {
   const values: unknown[] = [];
   let bytes = snapshot.spans.length * 256;
   let visited = 0;
-  for (const span of snapshot.spans) values.push(span.input, span.output, span.toolCalls, span.tools, span.error, span.name);
+  for (const span of snapshot.spans) values.push(span.input, span.output, span.toolCalls, span.tools, span.error, span.name, span.toolName, span.model, span.finishReason);
   while (values.length && bytes <= limit && visited++ < 100_000) {
     const value = values.pop();
     if (typeof value === "string") bytes += value.length * 2;
@@ -1296,6 +1296,7 @@ ${library}`;
     run.deferred.push(...pending.slice(next));
     if (stale()) return;
     await this.summarize(run, snap, stale);
+    if (stale()) return;
     run.snapshot = undefined;
     run.snapshotBytes = 0;
     this.scheduleLiveRelease(run);
