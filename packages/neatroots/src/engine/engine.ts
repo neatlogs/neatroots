@@ -337,7 +337,7 @@ export class Engine {
     else if (run.snapshot) {
       const spans = new Map(run.snapshot.spans.map((s) => [s.id, s]));
       for (const s of u.spans) {
-        if (s.row.name === "neatroots.guidance" || s.row.name === "roots.guidance") spans.delete(s.row.span_id);
+        if (s.row.is_marker || s.row.name === "neatroots.guidance" || s.row.name === "roots.guidance") spans.delete(s.row.span_id);
         else spans.set(s.row.span_id, spanInfo(s.row, s.view, s.flags));
       }
       this.cacheSnapshot(run, {

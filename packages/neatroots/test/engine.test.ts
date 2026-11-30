@@ -244,7 +244,8 @@ rule:
     tb.roots.ingest([batch([{ ...toolSpan(t, root, "lookup_order", "{}", "broken"), spanId: toolId }])]);
     const corrected = { ...toolSpan(t, root, "lookup_order", "{}", "corrected"), spanId: toolId };
     const guidance = span({ traceId: t, parent: root, name: "neatroots.guidance", kind: "workflow" });
-    tb.roots.ingest([batch([corrected, guidance])]);
+    const marker = markerSpan(t, root);
+    tb.roots.ingest([batch([corrected, guidance, marker])]);
 
     const finding = await until(() => tb.roots.store.findingsForTrace(t).find((f) => f.check_id === "corrected-output"));
     await tb.roots.engine!.waitIdle(t, 5000);
@@ -252,6 +253,7 @@ rule:
     const reloaded = loadTrace(tb.roots.store, t);
     expect(incremental.spans).toEqual(reloaded.spans);
     expect(incremental.spans.map((s: { id: string }) => s.id)).not.toContain(guidance.spanId);
+    expect(incremental.spans.map((s: { id: string }) => s.id)).not.toContain(marker.spanId);
     const hit = evaluateRule(check as any, reloaded, false);
     expect(evaluateRule(check as any, incremental, false)).toEqual(hit);
     expect(hit?.evidenceSpanIds).toEqual(finding.evidence_span_ids);
