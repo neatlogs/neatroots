@@ -91,8 +91,19 @@ function normValue(v: any): AnyValue {
   const pick = (a: string, b: string) => (a in v ? v[a] : v[b]);
   if ("stringValue" in v || "string_value" in v) return { stringValue: String(pick("stringValue", "string_value") ?? "") };
   if ("boolValue" in v || "bool_value" in v) return { boolValue: Boolean(pick("boolValue", "bool_value")) };
-  if ("intValue" in v || "int_value" in v) return { intValue: longToString(pick("intValue", "int_value")) };
-  if ("doubleValue" in v || "double_value" in v) return { doubleValue: Number(pick("doubleValue", "double_value")) };
+  if ("intValue" in v || "int_value" in v) {
+    const raw = pick("intValue", "int_value");
+    if (typeof raw === "number" && Number.isInteger(raw)) return { intValue: longToString(raw) };
+    if (typeof raw === "string" && /^-?\d+$/.test(raw)) return { intValue: raw };
+    if (raw && typeof raw === "object" && "low" in raw && "high" in raw) return { intValue: longToString(raw) };
+    throw new Error("intValue must be an integer");
+  }
+  if ("doubleValue" in v || "double_value" in v) {
+    const raw = pick("doubleValue", "double_value");
+    if (typeof raw === "number") return { doubleValue: raw };
+    if (typeof raw === "string" && raw !== "" && Number.isFinite(Number(raw))) return { doubleValue: Number(raw) };
+    throw new Error("doubleValue must be a number");
+  }
   if ("bytesValue" in v || "bytes_value" in v) {
     const b = pick("bytesValue", "bytes_value");
     return { bytesValue: typeof b === "string" ? b : Buffer.from(b ?? []).toString("base64") };
