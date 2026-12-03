@@ -283,6 +283,20 @@ rule:
     expect(run.snapshotDisabled).toBe(true);
   });
 
+  it("counts run metadata toward the live snapshot byte limit", async () => {
+    const { tb } = await setup();
+    const { t } = startRun(tb);
+    const engine = tb.roots.engine as any;
+    const run = engine.live.get(t);
+    expect(run.snapshot).toBeDefined();
+    engine.cacheSnapshot(run, {
+      ...run.snapshot,
+      run: { ...run.snapshot.run, project: "x".repeat(2_100_000) },
+    });
+    expect(run.snapshot).toBeUndefined();
+    expect(run.snapshotDisabled).toBe(true);
+  });
+
   it("deduplicates a finding when question evaluations finish together", async () => {
     const { tb } = await setup(["did it fail"]);
     const { t } = startRun(tb);

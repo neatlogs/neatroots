@@ -119,7 +119,7 @@ function clip(s: string, n: number): string {
 }
 
 function estimateSnapshotBytes(snapshot: TraceSnapshot, limit: number): number {
-  const values: unknown[] = [];
+  const values: unknown[] = [snapshot.run];
   let bytes = snapshot.spans.length * 256;
   let visited = 0;
   for (const span of snapshot.spans) values.push(span.input, span.output, span.toolCalls, span.tools, span.error, span.name, span.toolName, span.model, span.finishReason);
