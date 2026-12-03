@@ -297,6 +297,35 @@ rule:
     expect(run.snapshotDisabled).toBe(true);
   });
 
+  it("forgets deleted spans before the same trace ID receives another span", async () => {
+    const llm = await mockLlm();
+    const tb = await makeRoots({ serve: true, llmUrl: llm.url });
+    cleanup.push(async () => { await tb.close(); await llm.close(); });
+    const { t, root } = startRun(tb);
+    const oldTool = toolSpan(t, root, "lookup_order", "{}", "old result");
+    tb.roots.ingest([batch([oldTool])]);
+    expect((tb.roots.engine as any).live.get(t).snapshot.spans).toHaveLength(2);
+
+    const deleted = await fetch(`${tb.url}/api/runs/${t}`, { method: "DELETE" });
+    expect(deleted.status).toBe(200);
+    expect((tb.roots.engine as any).live.has(t)).toBe(false);
+
+    const newTool = toolSpan(t, root, "lookup_order", "{}", "new result");
+    tb.roots.ingest([batch([newTool])]);
+    const snapshot = (tb.roots.engine as any).live.get(t).snapshot;
+    expect(snapshot.spans.map((s: { id: string }) => s.id)).toEqual([newTool.spanId]);
+    expect(snapshot.spans).toEqual(loadTrace(tb.roots.store, t).spans);
+  });
+
+  it("forgets live state when retention deletes a run", async () => {
+    const { tb } = await setup();
+    const { t } = startRun(tb);
+    expect((tb.roots.engine as any).live.has(t)).toBe(true);
+
+    expect(tb.roots.store.sweep(999_999, 0)).toBe(1);
+    expect((tb.roots.engine as any).live.has(t)).toBe(false);
+  });
+
   it("deduplicates a finding when question evaluations finish together", async () => {
     const { tb } = await setup(["did it fail"]);
     const { t } = startRun(tb);

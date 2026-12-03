@@ -326,6 +326,20 @@ export class Engine {
     return r;
   }
 
+  /** Discard cached work after an API or retention deletion, before a trace ID is reused. */
+  forgetRuns(traceIds: string[]): void {
+    for (const traceId of traceIds) {
+      const run = this.live.get(traceId);
+      if (run) {
+        run.endPass++;
+        clearTimeout(run.debounce);
+        clearTimeout(run.endTimer);
+        this.live.delete(traceId);
+      }
+      this.progress.done(traceId);
+    }
+  }
+
   private onTrace(u: TraceUpdate): void {
     const run = this.liveRun(u.traceId);
     if (!run) return;
