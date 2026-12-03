@@ -69,3 +69,12 @@ export function formatJUnit(r: { runs: OfflineRun[]; errors: string[] }): string
 export function formatJUnitError(message: string): string {
   return wrap([errorCase(SUITE, message)], 0, 1);
 }
+
+/** What a report says about a file that could not be read: its name and where it stopped, never the importer's text, which can quote the file. */
+export function describeInputError(file: string, message: string): string {
+  const fileLine = /\bline (\d+):/.exec(message)?.[1];
+  const at = /\(line (\d+) column (\d+)\)/.exec(message);
+  const position = /\bposition (\d+)/.exec(message)?.[1];
+  const where = fileLine ? `line ${fileLine}${at ? ` column ${at[2]}` : ""}` : at ? `line ${at[1]} column ${at[2]}` : position ? `position ${position}` : "";
+  return `${file}: could not be read as a trace file${where ? ` (${where})` : ""}`;
+}

@@ -4,7 +4,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
-import { formatJUnit, formatJUnitError } from "../src/checks/junit.js";
+import { describeInputError, formatJUnit, formatJUnitError } from "../src/checks/junit.js";
 import type { OfflineRun } from "../src/checks/offline.js";
 
 // Issue #212: an opt-in JUnit XML report for `neatroots check`, beside the text and JSON output.
@@ -74,6 +74,16 @@ describe("the JUnit report", () => {
     const xml = formatJUnitError("trace.json: not valid JSON");
     expect(xml).toContain('tests="1" failures="0" errors="1"');
     expect(xml).toContain('<error message="trace.json: not valid JSON" type="neatroots.error">');
+  });
+
+  it("names a file that could not be read and where it stopped, without quoting the file", () => {
+    const quoted = `bad.json: Unexpected token 'S', "SECRET-BOD"... is not valid JSON`;
+    expect(describeInputError("dir/bad.json", quoted)).toBe("dir/bad.json: could not be read as a trace file");
+    expect(describeInputError("dir/bad.json", "bad.json: Expected property name or '}' in JSON at position 2 (line 1 column 3)")).toBe("dir/bad.json: could not be read as a trace file (line 1 column 3)");
+    expect(describeInputError("old.json", "old.json: Unexpected token } in JSON at position 5")).toBe("old.json: could not be read as a trace file (position 5)");
+    expect(describeInputError("t.jsonl", `t.jsonl line 7: Unexpected token 'S', "SECRET"... is not valid JSON`)).toBe("t.jsonl: could not be read as a trace file (line 7)");
+    expect(describeInputError("t.jsonl", "t.jsonl line 7: Expected ',' or '}' after property value in JSON at position 9 (line 1 column 10)")).toBe("t.jsonl: could not be read as a trace file (line 7 column 10)");
+    expect(describeInputError("x.json", "x.json has no traces")).toBe("x.json: could not be read as a trace file");
   });
 });
 
@@ -166,24 +176,31 @@ describe("neatroots check --junit", () => {
 
   it("reports unreadable input as an error report, never a clean one, and exits 2", () => {
     const bad = path.join(dir, "bad.json");
-    fs.writeFileSync(bad, "{ not json");
+    fs.writeFileSync(bad, "SECRET-BODY-TEXT is not json");
     const out = path.join(dir, "invalid.xml");
     const r = cli([bad, "--checks", clean(), "--junit", out]);
     expect(r.status).toBe(2);
     const xml = fs.readFileSync(out, "utf8");
     expect(xml).toContain('tests="1" failures="0" errors="1"');
     expect(xml).not.toContain('errors="0"');
+    expect(xml).toContain("bad.json: could not be read as a trace file");
+    // The parser's message quotes part of the file; the console keeps it, the report must not.
+    expect(r.stderr).toContain("is not valid JSON");
+    expect(xml).not.toContain("SECRET");
   });
 
-  it("exits 2 with a message when the report cannot be written", () => {
+  it("still prints the result, then exits 2, when the report cannot be written", () => {
     const r = cli([trace, "--checks", clean(), "--junit", dir]);
     expect(r.status).toBe(2);
-    expect(r.stderr).toContain("✗");
+    expect(r.stdout).toContain("1 run, 0 with findings");
+    expect(r.stderr).toContain("couldn't write the JUnit report");
   });
 
   it("writes no report unless asked", () => {
-    const before = fs.readdirSync(dir).length;
-    cli([trace, "--checks", clean()]);
-    expect(fs.readdirSync(dir).length).toBe(before);
+    const checks = clean();
+    cli([trace, "--checks", checks]); // the first run creates neatroots' own home folder
+    const before = fs.readdirSync(dir).sort();
+    cli([trace, "--checks", checks]);
+    expect(fs.readdirSync(dir).sort()).toEqual(before);
   });
 });
