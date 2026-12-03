@@ -30,6 +30,17 @@ export interface OfflineOptions {
   only?: string[];
 }
 
+/** A trace file that could not be read as a trace; its message is for the console and may quote the file. */
+export class InputError extends Error {
+  constructor(
+    readonly file: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "InputError";
+  }
+}
+
 /** Runs every rule check over saved traces, with no server and no model. Question checks are skipped. */
 export function checkFiles(files: string[], opts: OfflineOptions = {}): { runs: OfflineRun[]; rules: string[]; errors: string[] } {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "neatroots-check-"));
@@ -45,7 +56,13 @@ export function checkFiles(files: string[], opts: OfflineOptions = {}): { runs: 
     if (unknown.length) throw new Error(`no rule check named ${unknown.join(", ")}`);
     const runs: OfflineRun[] = [];
     for (const file of files) {
-      const traceIds = store.ingest(parseTraceFile(fs.readFileSync(file, "utf8"), path.basename(file))).map((u) => u.traceId);
+      let batches;
+      try {
+        batches = parseTraceFile(fs.readFileSync(file, "utf8"), path.basename(file));
+      } catch (e) {
+        throw new InputError(file, (e as Error).message);
+      }
+      const traceIds = store.ingest(batches).map((u) => u.traceId);
       for (const traceId of [...new Set(traceIds)]) {
         const run = store.getRun(traceId);
         const snap = loadTrace(store, traceId);

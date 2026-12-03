@@ -17,7 +17,8 @@ import { registerCloudImportCommands, registerDataCommands } from "./cli/data.js
 import { connectClient, findClient, listClients, serverCommand, CLIENTS } from "./mcp/clients.js";
 import { parseChecks } from "./checks/registry.js";
 import { checkWarnings } from "./checks/lint.js";
-import { checkFiles } from "./checks/offline.js";
+import { checkFiles, InputError } from "./checks/offline.js";
+import { describeInputError, formatJUnit, formatJUnitError } from "./checks/junit.js";
 import { hardwareTier } from "./models/llm.js";
 import { setCloudKey, deleteCloudKey, getCloudKey, getCloudToken } from "./relay/keychain.js";
 import { LAYA_DOWNLOAD_MB } from "./models/laya.js";
@@ -397,7 +398,13 @@ program
   .option("--checks <dir...>", "extra checks folders")
   .option("--only <ids>", "only these rule ids, comma-separated")
   .option("--json", "print the result as JSON")
-  .action((files: string[], opts: { checks?: string[]; only?: string; json?: boolean }) => {
+  .option("--junit <file>", "also write a JUnit XML report to this file, for CI test-result viewers")
+  .action((files: string[], opts: { checks?: string[]; only?: string; json?: boolean; junit?: string }) => {
+    const report = (xml: string) => {
+      if (!opts.junit) return;
+      fs.mkdirSync(path.dirname(path.resolve(opts.junit)), { recursive: true });
+      fs.writeFileSync(opts.junit, xml);
+    };
     try {
       const r = checkFiles(files, { dirs: opts.checks, only: opts.only?.split(",").map((s) => s.trim()).filter(Boolean) });
       const failed = r.runs.filter((x) => x.findings.length);
@@ -411,8 +418,21 @@ program
         }
         console.log(`\n${r.runs.length} run${r.runs.length === 1 ? "" : "s"}, ${failed.length} with findings, ${r.rules.length} rules`);
       }
-      process.exit(r.errors.length ? 2 : failed.length ? 1 : 0);
+      let code = r.errors.length ? 2 : failed.length ? 1 : 0;
+      // The result is already printed, so a report that cannot be written does not hide it.
+      try {
+        report(formatJUnit(r));
+      } catch (e) {
+        console.error(`✗ couldn't write the JUnit report: ${(e as Error).message}`);
+        code = 2;
+      }
+      process.exit(code);
     } catch (e) {
+      try {
+        report(formatJUnitError(e instanceof InputError ? describeInputError(e.file, e.message) : (e as Error).message));
+      } catch {
+        // The original error is the one to report.
+      }
       console.error(`✗ ${(e as Error).message}`);
       process.exit(2);
     }
