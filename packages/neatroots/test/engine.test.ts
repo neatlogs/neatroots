@@ -326,6 +326,62 @@ rule:
     expect((tb.roots.engine as any).live.has(t)).toBe(false);
   });
 
+  it("cancels queued checks and wakes idle waiters when a deleted trace ID is reused", async () => {
+    const { tb } = await setup();
+    const { t, root } = startRun(tb);
+    const engine = tb.roots.engine as any;
+    const oldRun = engine.live.get(t);
+    const oldSpan = toolSpan(t, root, "lookup_order", "{}", "old result");
+    tb.roots.ingest([batch([oldSpan])]);
+    const check = { id: "deleted-run-check", kind: "yes_no", scope: "span", title: "Deleted run", ask: "Was the old result wrong?", flag_at: 0.8 };
+    oldRun.spanQueue.set(check.id, [oldSpan.spanId]);
+    let release!: () => void;
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    engine.decisions.isSlow = async () => {
+      entered();
+      await new Promise<void>((resolve) => { release = resolve; });
+      return false;
+    };
+    const draining = engine.track(oldRun, engine.drainSpanQueue(oldRun, check, {}));
+    await started;
+    const idle = engine.waitIdle(t, 5000);
+
+    tb.roots.store.deleteRun(t);
+    expect(await idle).toBe(true);
+    const newSpan = toolSpan(t, root, "lookup_order", "{}", "new result");
+    tb.roots.ingest([batch([newSpan])]);
+    release();
+    await draining;
+
+    expect(engine.live.get(t)).not.toBe(oldRun);
+    expect(tb.roots.store.decisionsForTrace(t).filter((d) => d.check_id === check.id)).toEqual([]);
+    expect(tb.roots.store.findingsForTrace(t).filter((f) => f.check_id === check.id)).toEqual([]);
+  });
+
+  it("discards a model answer from a deleted run after the trace ID is reused", async () => {
+    const { tb } = await setup();
+    const { t, root } = startRun(tb);
+    const engine = tb.roots.engine as any;
+    const oldRun = engine.live.get(t);
+    const check = { id: "deleted-answer-check", kind: "yes_no", scope: "span", title: "Deleted answer", ask: "Was it wrong?", flag_at: 0.8 };
+    let answer!: (value: unknown) => void;
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    engine.decisions.decide = async () => {
+      entered();
+      return new Promise((resolve) => { answer = resolve; });
+    };
+    const deciding = engine.decideAndApply(oldRun, check, {}, "old evidence", [], oldRun.snapshot, root);
+    await started;
+    tb.roots.store.deleteRun(t);
+    tb.roots.ingest([batch([toolSpan(t, root, "lookup_order", "{}", "new result")])]);
+    answer({ answers: { [check.id]: { probability: 0.1, choice: "no" } }, backend: "test", model: "test", latencyMs: 1 });
+    await deciding;
+
+    expect(tb.roots.store.decisionsForTrace(t).filter((d) => d.check_id === check.id)).toEqual([]);
+  });
+
   it("deduplicates a finding when question evaluations finish together", async () => {
     const { tb } = await setup(["did it fail"]);
     const { t } = startRun(tb);
