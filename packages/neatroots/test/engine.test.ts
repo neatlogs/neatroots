@@ -692,6 +692,39 @@ rule:
 });
 
 describe("planning", () => {
+  it("retries shared planning when its initiating run is deleted", async () => {
+    const { tb } = await setup();
+    const engine = tb.roots.engine as any;
+    const realChat = tb.roots.llm.chat.bind(tb.roots.llm);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    let calls = 0;
+    tb.roots.llm.isAvailable = async () => true;
+    tb.roots.llm.chat = (async (...args: Parameters<typeof realChat>) => {
+      if (args[1]?.schema?.name === "plan") {
+        calls++;
+        if (calls === 1) {
+          entered();
+          await gate;
+        }
+      }
+      return realChat(...args);
+    }) as typeof tb.roots.llm.chat;
+    const first = startRun(tb);
+    await started;
+    const second = startRun(tb);
+    await until(() => !!engine.live.get(second.t)?.planning);
+
+    tb.roots.store.deleteRun(first.t);
+    release();
+    await until(() => tb.roots.store.getRun(second.t)?.plan_id, 15_000);
+
+    expect(calls).toBe(2);
+    expect(tb.roots.store.getRun(second.t)?.plan_id).toBeTruthy();
+  });
+
   it("makes one plan per workflow when runs start together, and always includes baseline questions", async () => {
     const llm = await mockLlm({ delayMs: 150 });
     const tb = await makeRoots({ llmUrl: llm.url });

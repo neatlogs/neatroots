@@ -1094,12 +1094,17 @@ export class Engine {
       shared.then((plan) => {
         run.planning = undefined;
         if (!this.isCurrent(run)) return;
+        const latest = loadTrace(this.roots.store, run.traceId);
+        if (!plan) {
+          // The run that started shared planning may have been deleted while the model answered.
+          this.ensurePlan(run, latest);
+          return;
+        }
         if (plan && run.plan !== plan) {
           run.plan = plan;
           this.roots.store.setRunPlan(run.traceId, plan.id);
         }
         // Catch up on spans that arrived while planning.
-        const latest = loadTrace(this.roots.store, run.traceId);
         this.scheduleQuestions(run, latest, latest.spans);
       }),
     ) as Promise<void>;
