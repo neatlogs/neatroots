@@ -1537,9 +1537,9 @@ ${library}`;
   async recheck(traceId: string, opts: { resume?: boolean } = {}): Promise<void> {
     const row = this.roots.store.getRun(traceId);
     if (!row) return;
-    // Startup recovery can race a live end pass. That pass already owns the work.
-    if (opts.resume && this.live.has(traceId)) return;
     const previous = this.live.get(traceId);
+    // Startup recovery can race an already scheduled live end pass. Let that pass finish.
+    if (opts.resume && previous?.ended && !previous.endHandled) return;
     if (previous) {
       previous.cancelled = true;
       clearTimeout(previous.debounce);
