@@ -61,7 +61,7 @@ export class Roots {
   constructor(opts: RootsOptions = {}) {
     this.home = opts.home ?? rootsHome();
     this.config = opts.config ?? loadConfig();
-    this.store = new Store(path.join(this.home, "data"));
+    this.store = new Store(path.join(this.home, "data"), (traceIds) => this.engine?.forgetRuns(traceIds));
     this.llm = new LlmClient(this.config.llm, { secret: (n) => getSecret(n), redactPatterns: () => this.config.cloud.redactPatterns });
     this.laya = new LayaManager(this.home, this.config.classifier);
     this.decisions = new DecisionModel(

@@ -4,7 +4,8 @@ import { hex, makeRoots } from "./helpers.js";
 
 /** Private fields exercised by #215 (waitIdle timeout must not leave stale waiters). */
 type EnginePriv = Engine & {
-  jobs: Map<string, number>;
+  jobs: Map<{ traceId: string; dirty: Set<string> }, number>;
+  live: Map<string, { traceId: string; dirty: Set<string> }>;
   idleWaiters: Map<string, (() => void)[]>;
 };
 
@@ -21,7 +22,9 @@ describe("Engine.waitIdle (#215)", () => {
     const traceId = hex(16);
     const priv = engine as EnginePriv;
     // Simulate a check job still running so waitIdle waits, then times out (no ingest → no async track).
-    priv.jobs.set(traceId, 1);
+    const run = { traceId, dirty: new Set<string>() };
+    priv.live.set(traceId, run);
+    priv.jobs.set(run, 1);
 
     expect(await engine.waitIdle(traceId, 5)).toBe(false);
 

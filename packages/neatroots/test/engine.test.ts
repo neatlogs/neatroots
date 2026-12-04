@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { checkFromInput } from "../src/server/api.js";
+import { evaluateRule } from "../src/checks/rules.js";
+import { loadTrace } from "../src/engine/trace.js";
 import { batch, hex, llmSpan, makeRoots, markerSpan, mockLlm, s, span, toolSpan, until, type TestRoots } from "./helpers.js";
 
 const cleanup: (() => Promise<void>)[] = [];
@@ -223,6 +225,163 @@ describe("engine", () => {
     expect(tb.roots.store.notesForTrace(t)).toEqual([]);
   });
 
+  it("matches a full reload after a corrected span and guidance span arrive", async () => {
+    const { tb } = await setup();
+    const check = checkFromInput(`
+id: corrected-output
+kind: rule
+title: Corrected output
+rule:
+  type: match
+  field: output
+  pattern: corrected
+  span: { type: tool }
+`).check;
+    if (!check) throw new Error("rule did not parse");
+    tb.roots.checks.save(check, "user");
+    const { t, root } = startRun(tb);
+    const toolId = hex(8);
+    tb.roots.ingest([batch([{ ...toolSpan(t, root, "lookup_order", "{}", "broken"), spanId: toolId }])]);
+    const corrected = { ...toolSpan(t, root, "lookup_order", "{}", "corrected"), spanId: toolId };
+    const guidance = span({ traceId: t, parent: root, name: "neatroots.guidance", kind: "workflow" });
+    const marker = markerSpan(t, root);
+    tb.roots.ingest([batch([corrected, guidance, marker])]);
+    const incremental = (tb.roots.engine as any).live.get(t).snapshot;
+
+    const finding = await until(() => tb.roots.store.findingsForTrace(t).find((f) => f.check_id === "corrected-output"));
+    await tb.roots.engine!.waitIdle(t, 5000);
+    const reloaded = loadTrace(tb.roots.store, t);
+    expect(incremental.spans).toEqual(reloaded.spans);
+    expect(incremental.spans.map((s: { id: string }) => s.id)).not.toContain(guidance.spanId);
+    expect(incremental.spans.map((s: { id: string }) => s.id)).not.toContain(marker.spanId);
+    const hit = evaluateRule(check as any, reloaded, false);
+    expect(evaluateRule(check as any, incremental, false)).toEqual(hit);
+    expect(hit?.evidenceSpanIds).toEqual(finding.evidence_span_ids);
+  });
+
+  it("keeps an incremental snapshot instead of reloading the full trace for every batch", async () => {
+    const tb = await makeRoots();
+    cleanup.push(tb.close);
+    const original = tb.roots.store.getSpans.bind(tb.roots.store);
+    let fullLoads = 0;
+    tb.roots.store.getSpans = ((...args: Parameters<typeof original>) => {
+      fullLoads++;
+      return original(...args);
+    }) as typeof tb.roots.store.getSpans;
+    const { t, root } = startRun(tb);
+    for (let i = 0; i < 12; i++) tb.roots.ingest([batch([toolSpan(t, root, `tool_${i}`, `{ "i": ${i} }`, "ok")])]);
+    expect(fullLoads).toBe(1);
+  });
+
+  it("drops the live snapshot when its span limit is exceeded", async () => {
+    const { tb } = await setup();
+    const { t, root } = startRun(tb);
+    const spans = Array.from({ length: 257 }, () => span({ traceId: t, parent: root, name: "child", kind: "workflow" }));
+    tb.roots.ingest([batch(spans)]);
+    const run = (tb.roots.engine as any).live.get(t);
+    expect(run.snapshot).toBeUndefined();
+    expect(run.snapshotDisabled).toBe(true);
+  });
+
+  it("counts run metadata toward the live snapshot byte limit", async () => {
+    const { tb } = await setup();
+    const { t } = startRun(tb);
+    const engine = tb.roots.engine as any;
+    const run = engine.live.get(t);
+    expect(run.snapshot).toBeDefined();
+    engine.cacheSnapshot(run, {
+      ...run.snapshot,
+      run: { ...run.snapshot.run, project: "x".repeat(2_100_000) },
+    });
+    expect(run.snapshot).toBeUndefined();
+    expect(run.snapshotDisabled).toBe(true);
+  });
+
+  it("forgets deleted spans before the same trace ID receives another span", async () => {
+    const llm = await mockLlm();
+    const tb = await makeRoots({ serve: true, llmUrl: llm.url });
+    cleanup.push(async () => { await tb.close(); await llm.close(); });
+    const { t, root } = startRun(tb);
+    const oldTool = toolSpan(t, root, "lookup_order", "{}", "old result");
+    tb.roots.ingest([batch([oldTool])]);
+    expect((tb.roots.engine as any).live.get(t).snapshot.spans).toHaveLength(2);
+
+    const deleted = await fetch(`${tb.url}/api/runs/${t}`, { method: "DELETE" });
+    expect(deleted.status).toBe(200);
+    expect((tb.roots.engine as any).live.has(t)).toBe(false);
+
+    const newTool = toolSpan(t, root, "lookup_order", "{}", "new result");
+    tb.roots.ingest([batch([newTool])]);
+    const snapshot = (tb.roots.engine as any).live.get(t).snapshot;
+    expect(snapshot.spans.map((s: { id: string }) => s.id)).toEqual([newTool.spanId]);
+    expect(snapshot.spans).toEqual(loadTrace(tb.roots.store, t).spans);
+  });
+
+  it("forgets live state when retention deletes a run", async () => {
+    const { tb } = await setup();
+    const { t } = startRun(tb);
+    expect((tb.roots.engine as any).live.has(t)).toBe(true);
+
+    expect(tb.roots.store.sweep(999_999, 0)).toBe(1);
+    expect((tb.roots.engine as any).live.has(t)).toBe(false);
+  });
+
+  it("cancels queued checks and wakes idle waiters when a deleted trace ID is reused", async () => {
+    const { tb } = await setup();
+    const { t, root } = startRun(tb);
+    const engine = tb.roots.engine as any;
+    const oldRun = engine.live.get(t);
+    const oldSpan = toolSpan(t, root, "lookup_order", "{}", "old result");
+    tb.roots.ingest([batch([oldSpan])]);
+    const check = { id: "deleted-run-check", kind: "yes_no", scope: "span", title: "Deleted run", ask: "Was the old result wrong?", flag_at: 0.8 };
+    oldRun.spanQueue.set(check.id, [oldSpan.spanId]);
+    let release!: () => void;
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    engine.decisions.isSlow = async () => {
+      entered();
+      await new Promise<void>((resolve) => { release = resolve; });
+      return false;
+    };
+    const draining = engine.track(oldRun, engine.drainSpanQueue(oldRun, check, {}));
+    await started;
+    const idle = engine.waitIdle(t, 5000);
+
+    tb.roots.store.deleteRun(t);
+    expect(await idle).toBe(true);
+    const newSpan = toolSpan(t, root, "lookup_order", "{}", "new result");
+    tb.roots.ingest([batch([newSpan])]);
+    release();
+    await draining;
+
+    expect(engine.live.get(t)).not.toBe(oldRun);
+    expect(tb.roots.store.decisionsForTrace(t).filter((d) => d.check_id === check.id)).toEqual([]);
+    expect(tb.roots.store.findingsForTrace(t).filter((f) => f.check_id === check.id)).toEqual([]);
+  });
+
+  it("discards a model answer from a deleted run after the trace ID is reused", async () => {
+    const { tb } = await setup();
+    const { t, root } = startRun(tb);
+    const engine = tb.roots.engine as any;
+    const oldRun = engine.live.get(t);
+    const check = { id: "deleted-answer-check", kind: "yes_no", scope: "span", title: "Deleted answer", ask: "Was it wrong?", flag_at: 0.8 };
+    let answer!: (value: unknown) => void;
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    engine.decisions.decide = async () => {
+      entered();
+      return new Promise((resolve) => { answer = resolve; });
+    };
+    const deciding = engine.decideAndApply(oldRun, check, {}, "old evidence", [], oldRun.snapshot, root);
+    await started;
+    tb.roots.store.deleteRun(t);
+    tb.roots.ingest([batch([toolSpan(t, root, "lookup_order", "{}", "new result")])]);
+    answer({ answers: { [check.id]: { probability: 0.1, choice: "no" } }, backend: "test", model: "test", latencyMs: 1 });
+    await deciding;
+
+    expect(tb.roots.store.decisionsForTrace(t).filter((d) => d.check_id === check.id)).toEqual([]);
+  });
+
   it("deduplicates a finding when question evaluations finish together", async () => {
     const { tb } = await setup(["did it fail"]);
     const { t } = startRun(tb);
@@ -310,6 +469,7 @@ describe("a run that ended on a span whose parent had not arrived yet (#157)", (
       engine.releaseLive(entry);
       return engine.live.get(t) === undefined;
     });
+    expect((entry as any).snapshot).toBeUndefined();
   });
 
   it("stays running when one update carries the callee's end and the caller's open span", async () => {
@@ -532,6 +692,39 @@ rule:
 });
 
 describe("planning", () => {
+  it("retries shared planning when its initiating run is deleted", async () => {
+    const { tb } = await setup();
+    const engine = tb.roots.engine as any;
+    const realChat = tb.roots.llm.chat.bind(tb.roots.llm);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    let calls = 0;
+    tb.roots.llm.isAvailable = async () => true;
+    tb.roots.llm.chat = (async (...args: Parameters<typeof realChat>) => {
+      if (args[1]?.schema?.name === "plan") {
+        calls++;
+        if (calls === 1) {
+          entered();
+          await gate;
+        }
+      }
+      return realChat(...args);
+    }) as typeof tb.roots.llm.chat;
+    const first = startRun(tb);
+    await started;
+    const second = startRun(tb);
+    await until(() => !!engine.live.get(second.t)?.planning);
+
+    tb.roots.store.deleteRun(first.t);
+    release();
+    await until(() => tb.roots.store.getRun(second.t)?.plan_id, 15_000);
+
+    expect(calls).toBe(2);
+    expect(tb.roots.store.getRun(second.t)?.plan_id).toBeTruthy();
+  });
+
   it("makes one plan per workflow when runs start together, and always includes baseline questions", async () => {
     const llm = await mockLlm({ delayMs: 150 });
     const tb = await makeRoots({ llmUrl: llm.url });

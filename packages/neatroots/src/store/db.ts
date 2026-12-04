@@ -275,6 +275,7 @@ CREATE TABLE IF NOT EXISTS uploads (
 export interface IngestedSpan {
   row: SpanRow;
   view: SpanView;
+  flags?: number;
   isNew: boolean;
 }
 
@@ -432,7 +433,7 @@ export class Store {
     return !fs.existsSync(current) && fs.existsSync(legacy) ? legacy : current;
   }
 
-  constructor(dir: string) {
+  constructor(dir: string, private readonly onRunsDeleted?: (traceIds: string[]) => void) {
     this.dir = dir;
     fs.mkdirSync(dir, { recursive: true });
     this.file = Store.dbFile(dir);
@@ -527,7 +528,7 @@ export class Store {
             updates.set(span.traceId, u);
           }
           const row = this.writeSpan(span, view, resourceId, scopeId, now, !previous);
-          u.spans.push({ row, view, isNew: !previous });
+          u.spans.push({ row, view, flags: span.flags, isNew: !previous });
           const runFlags = this.updateRun(span, view, row, resAttrs, now, previous);
           if (runFlags.created) u.runCreated = true;
           if (runFlags.rootEnded) u.rootEnded = true;
@@ -1554,11 +1555,11 @@ export class Store {
   private deleteRunRows(traceIds: string[], notAfter?: number): { removed: number; shas: string[] } {
     if (!traceIds.length) return { removed: 0, shas: [] };
     const inIds = "trace_id IN (SELECT value FROM json_each(?))";
-    return this.db.transaction(() => {
+    const result = this.db.transaction(() => {
       let list = traceIds;
       if (notAfter !== undefined) {
         list = (this.db.prepare(`SELECT trace_id FROM runs WHERE ${inIds} AND pinned = 0 AND updated_ms < ?`).all(JSON.stringify(traceIds), notAfter) as { trace_id: string }[]).map((r) => r.trace_id);
-        if (!list.length) return { removed: 0, shas: [] };
+        if (!list.length) return { removed: 0, shas: [], deleted: [] };
       }
       const ids = JSON.stringify(list);
       const shas = (this.db.prepare(`SELECT DISTINCT j.value AS sha FROM spans, json_each(CASE WHEN json_valid(spans.blobs) THEN spans.blobs ELSE '[]' END) AS j WHERE spans.${inIds} AND spans.blobs IS NOT NULL`).all(ids) as { sha: string }[]).map((r) => r.sha);
@@ -1567,8 +1568,10 @@ export class Store {
         this.db.prepare(`DELETE FROM ${t} WHERE ${inIds}`).run(ids);
       }
       this.db.prepare(`DELETE FROM runs WHERE ${inIds}`).run(ids);
-      return { removed: list.length, shas };
+      return { removed: list.length, shas, deleted: list };
     })();
+    if (result.deleted.length) this.onRunsDeleted?.(result.deleted);
+    return { removed: result.removed, shas: result.shas };
   }
 
   /**

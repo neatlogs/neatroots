@@ -16,6 +16,7 @@ import {
   resolveRefs,
   runGoal,
   selectSpans,
+  spanInfo,
   toolsOffered,
   type SpanInfo,
   type TraceSnapshot,
@@ -59,6 +60,11 @@ const SLOW_SPAN_CHECKS_PER_RUN = 4;
  */
 const RULE_GRACE_MS = 250;
 
+const MAX_SNAPSHOT_SPANS = 256;
+const MAX_SNAPSHOT_BYTES = 4 * 1024 * 1024;
+const MAX_LIVE_SNAPSHOT_BYTES = 16 * 1024 * 1024;
+const MAX_LIVE_SNAPSHOTS = 64;
+
 /** Triage at or above this expected level gets an LLM investigation. */
 const INVESTIGATE_AT = 2.5;
 
@@ -96,6 +102,10 @@ interface LiveRun {
   answered?: { traceChecks: Set<string>; toolSpans: Set<string> };
   /** Checks re-run on a stored run: steering never had a chance, so nothing counts as missed. */
   rechecked?: boolean;
+  snapshot?: TraceSnapshot;
+  snapshotBytes: number;
+  snapshotDisabled?: boolean;
+  cancelled?: boolean;
 }
 
 export interface EngineStatus {
@@ -107,6 +117,32 @@ export interface EngineStatus {
 
 function clip(s: string, n: number): string {
   return s.length > n ? s.slice(0, n - 1) + "…" : s;
+}
+
+function estimateSnapshotBytes(snapshot: TraceSnapshot, limit: number): number {
+  const values: unknown[] = [snapshot.run];
+  let bytes = snapshot.spans.length * 256;
+  let visited = 0;
+  for (const span of snapshot.spans) values.push(span.input, span.output, span.toolCalls, span.tools, span.error, span.name, span.toolName, span.model, span.finishReason);
+  while (values.length && bytes <= limit && visited++ < 100_000) {
+    const value = values.pop();
+    if (typeof value === "string") bytes += value.length * 2;
+    else if (typeof value === "number") bytes += 8;
+    else if (value && typeof value === "object") {
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          values.push(item);
+          if (values.length + visited > 100_000) break;
+        }
+      } else for (const key in value) {
+        bytes += key.length * 2;
+        values.push((value as Record<string, unknown>)[key]);
+        if (values.length + visited > 100_000) break;
+      }
+    }
+  }
+  if (values.length) return limit + 1;
+  return bytes;
 }
 
 function toQuestion(c: QuestionCheck, params: Record<string, string>): DecisionQuestion {
@@ -171,7 +207,7 @@ export const QUIET_SWEEP_LIMIT = 50;
 export class Engine {
   private live = new Map<string, LiveRun>();
   private workflowPlanning = new Map<string, Promise<PlanRow | undefined>>();
-  private jobs = new Map<string, number>();
+  private jobs = new Map<LiveRun, number>();
   private idleWaiters = new Map<string, (() => void)[]>();
   private decisionDown = false;
   /** The quiet-run sweep in progress; a sweep that starts meanwhile waits for it instead of running alongside. */
@@ -192,31 +228,36 @@ export class Engine {
 
   // ----------------------------------------------------------- job tracking
 
-  private track<T>(traceId: string, p: Promise<T>): Promise<T | undefined> {
-    this.jobs.set(traceId, (this.jobs.get(traceId) ?? 0) + 1);
-    this.progress.checking(traceId);
+  private track<T>(run: LiveRun, p: Promise<T>): Promise<T | undefined> {
+    const traceId = run.traceId;
+    this.jobs.set(run, (this.jobs.get(run) ?? 0) + 1);
+    if (this.isCurrent(run)) this.progress.checking(traceId);
     return p
       .catch((err) => {
         log.warn(`check job failed for ${traceId.slice(0, 8)}: ${(err as Error).message}`);
         return undefined;
       })
       .finally(() => {
-        const n = (this.jobs.get(traceId) ?? 1) - 1;
+        const n = (this.jobs.get(run) ?? 1) - 1;
         if (n <= 0) {
-          this.jobs.delete(traceId);
+          this.jobs.delete(run);
+          if (!this.isCurrent(run)) return;
           if (this.live.get(traceId)?.endHandled) this.progress.done(traceId);
           // A debounced trace question still counts as pending; its flush wakes the waiters.
           if (this.pending(traceId)) return;
           for (const fn of this.idleWaiters.get(traceId) ?? []) fn();
           this.idleWaiters.delete(traceId);
-        } else this.jobs.set(traceId, n);
+        } else this.jobs.set(run, n);
       });
   }
 
   pending(traceId?: string): number {
-    if (traceId) return (this.jobs.get(traceId) ?? 0) + (this.live.get(traceId)?.dirty.size ? 1 : 0);
+    if (traceId) {
+      const run = this.live.get(traceId);
+      return run ? (this.jobs.get(run) ?? 0) + (run.dirty.size ? 1 : 0) : 0;
+    }
     let n = 0;
-    for (const v of this.jobs.values()) n += v;
+    for (const [run, v] of this.jobs) if (this.isCurrent(run)) n += v;
     return n;
   }
 
@@ -285,9 +326,31 @@ export class Engine {
       endHandled: false,
       endPass: 0,
       doctor: row.doctor === 1,
+      snapshotBytes: 0,
     };
     this.live.set(traceId, r);
     return r;
+  }
+
+  private isCurrent(run: LiveRun): boolean {
+    return !run.cancelled && this.live.get(run.traceId) === run;
+  }
+
+  /** Discard cached work after an API or retention deletion, before a trace ID is reused. */
+  forgetRuns(traceIds: string[]): void {
+    for (const traceId of traceIds) {
+      const run = this.live.get(traceId);
+      if (run) {
+        run.cancelled = true;
+        run.endPass++;
+        clearTimeout(run.debounce);
+        clearTimeout(run.endTimer);
+        this.live.delete(traceId);
+      }
+      this.progress.done(traceId);
+      for (const fn of this.idleWaiters.get(traceId) ?? []) fn();
+      this.idleWaiters.delete(traceId);
+    }
   }
 
   private onTrace(u: TraceUpdate): void {
@@ -296,6 +359,19 @@ export class Engine {
     if (run.doctor) {
       this.live.delete(u.traceId);
       return;
+    }
+    if (!run.snapshot && !run.snapshotDisabled) this.cacheSnapshot(run, loadTrace(this.roots.store, u.traceId));
+    else if (run.snapshot) {
+      const spans = new Map(run.snapshot.spans.map((s) => [s.id, s]));
+      for (const s of u.spans) {
+        if (s.row.is_marker || s.row.name === "neatroots.guidance" || s.row.name === "roots.guidance") spans.delete(s.row.span_id);
+        else spans.set(s.row.span_id, spanInfo(s.row, s.view, s.flags));
+      }
+      this.cacheSnapshot(run, {
+        traceId: u.traceId,
+        run: this.roots.store.getRun(u.traceId),
+        spans: [...spans.values()].sort((a, b) => a.startMs - b.startMs || a.seq - b.seq),
+      });
     }
     // The caller's own span arrived after the run ended on a span that only qualified through its
     // remote parent (#157). End-of-run work already ran on the callee's slice of the trace, so it is
@@ -317,13 +393,27 @@ export class Engine {
       clearTimeout(run.endTimer);
     }
     const fresh = u.spans.filter((s) => s.isNew && !s.view.isMarker);
-    if (fresh.length) this.track(u.traceId, this.handleSpans(run, fresh.map((s) => s.row.span_id)));
+    if (fresh.length) this.track(run, this.handleSpans(run, fresh.map((s) => s.row.span_id)));
     if (!reopened && (u.rootEnded || u.completed)) {
       run.ended = true;
       // Trailing spans can arrive in the next batch; give them a moment.
       clearTimeout(run.endTimer);
-      run.endTimer = setTimeout(() => void this.track(u.traceId, this.handleEnd(run)), 400);
+      run.endTimer = setTimeout(() => void this.track(run, this.handleEnd(run)), 400);
     }
+  }
+
+  private cacheSnapshot(run: LiveRun, snapshot: TraceSnapshot): void {
+    const bytes = estimateSnapshotBytes(snapshot, MAX_SNAPSHOT_BYTES);
+    const otherBytes = [...this.live.values()].reduce((total, item) => total + (item === run ? 0 : item.snapshotBytes), 0);
+    const otherCount = [...this.live.values()].filter((item) => item !== run && item.snapshot).length;
+    if (snapshot.spans.length > MAX_SNAPSHOT_SPANS || bytes > MAX_SNAPSHOT_BYTES || otherBytes + bytes > MAX_LIVE_SNAPSHOT_BYTES || otherCount >= MAX_LIVE_SNAPSHOTS) {
+      run.snapshot = undefined;
+      run.snapshotBytes = 0;
+      run.snapshotDisabled = true;
+      return;
+    }
+    run.snapshot = snapshot;
+    run.snapshotBytes = bytes;
   }
 
   /** Checks in force for a run: its plan plus every user, project and MCP question that applies. */
@@ -359,11 +449,12 @@ export class Engine {
   }
 
   private async handleSpans(run: LiveRun, spanIds: string[]): Promise<void> {
-    const snap = loadTrace(this.roots.store, run.traceId);
+    if (!this.isCurrent(run)) return;
+    const snap = run.snapshot ?? loadTrace(this.roots.store, run.traceId);
     const fresh = snap.spans.filter((s) => spanIds.includes(s.id));
     this.applyRules(run, snap, false, new Set(spanIds));
     this.ensurePlan(run, snap);
-    for (const s of fresh) if ((s.kind === "TOOL" || s.kind === "MCP_TOOL") && !run.answered?.toolSpans.has(s.id)) void this.track(run.traceId, this.labelTool(run, s, snap));
+    for (const s of fresh) if ((s.kind === "TOOL" || s.kind === "MCP_TOOL") && !run.answered?.toolSpans.has(s.id)) void this.track(run, this.labelTool(run, s, snap));
     if (run.plan) this.scheduleQuestions(run, snap, fresh);
   }
 
@@ -380,7 +471,7 @@ export class Engine {
           queue.push(s.id);
         }
         run.spanQueue.set(check.id, queue);
-        if (queue.length) void this.track(run.traceId, this.drainSpanQueue(run, check, params));
+        if (queue.length) void this.track(run, this.drainSpanQueue(run, check, params));
       } else if (fresh.some((s) => matchesSelector(s, sel))) {
         run.dirty.add(check.id);
       }
@@ -392,7 +483,7 @@ export class Engine {
   private scheduleFlush(run: LiveRun): void {
     clearTimeout(run.debounce);
     const delay = this.idleWaiters.has(run.traceId) ? 0 : 300;
-    run.debounce = setTimeout(() => void this.track(run.traceId, this.flushDirty(run)), delay);
+    run.debounce = setTimeout(() => void this.track(run, this.flushDirty(run)), delay);
   }
 
   /**
@@ -400,13 +491,16 @@ export class Engine {
    * asked; when the LLM stands in, only the newest waiting span is asked, up to a per-run cap.
    */
   private async drainSpanQueue(run: LiveRun, check: QuestionCheck, params: Record<string, string>): Promise<void> {
+    if (!this.isCurrent(run)) return;
     if (run.spanBusy.has(check.id)) return;
     run.spanBusy.add(check.id);
     try {
       for (;;) {
+        if (!this.isCurrent(run)) break;
         const queue = run.spanQueue.get(check.id) ?? [];
         if (!queue.length) break;
         const slow = await this.decisions.isSlow([toQuestion(check, params)]);
+        if (!this.isCurrent(run)) break;
         let spanId: string;
         if (slow) {
           spanId = queue[queue.length - 1];
@@ -426,11 +520,13 @@ export class Engine {
 
   /** One more try for spans whose model call failed live, still within the slow-mode cap on attempts. */
   private async retryFailedSpans(run: LiveRun, check: QuestionCheck, params: Record<string, string>): Promise<void> {
+    if (!this.isCurrent(run)) return;
     const retry = run.retrySpans.get(check.id);
     if (!retry?.size) return;
     run.retrySpans.delete(check.id);
     const slow = await this.decisions.isSlow([toQuestion(check, params)]);
     for (const spanId of retry) {
+      if (!this.isCurrent(run)) break;
       if (slow) {
         const asked = run.spanAsked.get(check.id) ?? 0;
         if (asked >= SLOW_SPAN_CHECKS_PER_RUN) break;
@@ -441,10 +537,12 @@ export class Engine {
   }
 
   private async flushDirty(run: LiveRun): Promise<void> {
+    if (!this.isCurrent(run)) return;
     const ids = [...run.dirty];
     run.dirty.clear();
-    const snap = loadTrace(this.roots.store, run.traceId);
+    const snap = run.snapshot ?? loadTrace(this.roots.store, run.traceId);
     for (const { check, params } of this.questionsFor(run)) {
+      if (!this.isCurrent(run)) break;
       if (!ids.includes(check.id)) continue;
       await this.askTrace(run, check, params, snap);
     }
@@ -514,12 +612,13 @@ export class Engine {
     if (due === undefined) {
       run.ruleGrace.set(ruleId, false);
       const recheck = new Promise((r) => setTimeout(r, RULE_GRACE_MS)).then(() => {
+        if (!this.isCurrent(run)) return;
         if (!run.ruleGrace.has(ruleId)) return;
         run.ruleGrace.set(ruleId, true);
         // At run end the rules are applied without waiting, so there is nothing left to do.
         if (!run.endHandled) this.applyRules(run, loadTrace(this.roots.store, run.traceId), false);
       });
-      void this.track(run.traceId, recheck);
+      void this.track(run, recheck);
     }
     return true;
   }
@@ -534,13 +633,14 @@ export class Engine {
   // ------------------------------------------------------------- questions
 
   private async askSpan(run: LiveRun, check: QuestionCheck, params: Record<string, string>, spanId: string): Promise<void> {
-    const snap = loadTrace(this.roots.store, run.traceId);
+    if (!this.isCurrent(run)) return;
+    const snap = run.snapshot ?? loadTrace(this.roots.store, run.traceId);
     const span = snap.spans.find((s) => s.id === spanId);
     if (!span) return;
     const ev = buildEvidence(snap, check.evidence, { focus: span });
     const outcome = await this.decideAndApply(run, check, params, ev.text, ev.spanIds, snap, spanId);
     // The model call failed (a timeout or dropped connection lands here too): run end tries once more.
-    if (outcome === "unavailable" && !run.endHandled) {
+    if (outcome === "unavailable" && this.isCurrent(run) && !run.endHandled) {
       const retry = run.retrySpans.get(check.id) ?? new Set<string>();
       retry.add(spanId);
       run.retrySpans.set(check.id, retry);
@@ -548,6 +648,7 @@ export class Engine {
   }
 
   private async askTrace(run: LiveRun, check: QuestionCheck, params: Record<string, string>, snap: TraceSnapshot): Promise<void> {
+    if (!this.isCurrent(run)) return;
     if (run.answered?.traceChecks.has(check.id)) return;
     const ev = buildEvidence(snap, check.evidence);
     if (!ev.spanIds.length && !check.evidence?.final_output) return;
@@ -565,7 +666,7 @@ export class Engine {
     asks.out.set(mine, new Promise<void>((r) => (settle = r)));
     const current = async () => {
       for (;;) {
-        if (this.live.get(run.traceId) !== run || asks.written > mine) return false;
+        if (!this.isCurrent(run) || asks.written > mine) return false;
         const newer = [...asks.out].filter(([n]) => n > mine).map(([, p]) => p);
         if (!newer.length) break;
         await Promise.all(newer);
@@ -581,7 +682,7 @@ export class Engine {
       settle();
     }
     // Not asked after all, so the run-end pass asks again; unless an overlapping pass cached newer evidence.
-    if (outcome === "unavailable" && run.traceEvidence.get(check.id) === key) run.traceEvidence.delete(check.id);
+    if (outcome === "unavailable" && this.isCurrent(run) && run.traceEvidence.get(check.id) === key) run.traceEvidence.delete(check.id);
   }
 
   private async decideAndApply(
@@ -595,6 +696,8 @@ export class Engine {
     /** Asked right before each write: false when a newer call took over, so this result is dropped. */
     current: () => boolean | Promise<boolean> = () => true,
   ): Promise<"unavailable" | void> {
+    const stillCurrent = async () => this.isCurrent(run) && await current();
+    if (!this.isCurrent(run)) return;
     const dismissed = () => this.roots.store.latestFindingFor(run.traceId, check.id)?.status === "dismissed";
     if (dismissed()) return;
     let result: DecisionResult;
@@ -607,13 +710,13 @@ export class Engine {
         this.decisionDown = true;
         return "unavailable";
       }
-      if (!(await current()) || dismissed()) return;
+      if (!(await stillCurrent()) || dismissed()) return;
       // A model error or timeout is a failed check, never a "no".
       const f = recordFailure(this.roots.store, { traceId: run.traceId, checkId: check.id, title: checkTitle(check), spanId, spanIds, message: (err as Error).message });
       if (f) this.roots.bus.emit("finding", f);
       return;
     }
-    if (!(await current()) || dismissed()) return;
+    if (!(await stillCurrent()) || dismissed()) return;
     const answer = result.answers[check.id];
     const verdict = flagged(check, result);
     this.roots.store.insertDecision({
@@ -646,7 +749,7 @@ export class Engine {
       // A second look, with a quote that must be in the run, before anything is raised.
       if ((run.rejected.get(check.id) ?? 0) >= 3) return;
       const check2 = check.kind === "yes_no" ? await verifyFlag(this.llm, fillTemplate(check.ask, params) || check.ask, evidence) : undefined;
-      if (!(await current()) || dismissed()) return;
+      if (!(await stillCurrent()) || dismissed()) return;
       if (check2 && !check2.verified) {
         run.rejected.set(check.id, (run.rejected.get(check.id) ?? 0) + 1);
         log.debug(`${check.id}: flag not confirmed on a second look${check2.quote ? ` (quote: ${clip(check2.quote, 80)})` : ""}`);
@@ -714,6 +817,7 @@ export class Engine {
   // ------------------------------------------------------- tool result labels
 
   private async labelTool(run: LiveRun, s: SpanInfo, snap: TraceSnapshot): Promise<void> {
+    if (!this.isCurrent(run)) return;
     let label = heuristicToolLabel(s);
     let backend = "heuristic";
     let probability = 1;
@@ -740,6 +844,7 @@ export class Engine {
         return;
       }
     }
+    if (!this.isCurrent(run)) return;
     this.roots.store.insertDecision({
       trace_id: run.traceId,
       check_id: "neatroots.tool-result",
@@ -772,7 +877,7 @@ export class Engine {
       const template = this.steering.push({ traceId: run.traceId, findingId: f.id, kind: "template", text: this.renderGuidance(c, params, f.title) });
       if (template && run.used.notes < this.roots.config.budgets.notesPerRun) {
         run.used.notes++;
-        void this.track(run.traceId, this.writeNote(run, f, template));
+        void this.track(run, this.writeNote(run, f, template));
       }
     } else if (!run.endHandled && !run.rechecked && this.steering.mode(run.project) !== "off" && !this.overlapsNotedFinding(run.traceId, f, true)) {
       // A live check raised this, but the run was already over (the agent finished before the
@@ -789,7 +894,7 @@ export class Engine {
       });
       this.roots.bus.emit("note", note);
     }
-    void this.track(run.traceId, this.triage(run, f));
+    void this.track(run, this.triage(run, f));
     void snap;
   }
 
@@ -814,6 +919,7 @@ export class Engine {
 
   /** Asks the decision model how much a finding needs a closer look (0–4). */
   private async triage(run: LiveRun, f: Finding): Promise<void> {
+    if (!this.isCurrent(run)) return;
     const snap = loadTrace(this.roots.store, run.traceId);
     const ev = this.findingEvidence(snap, f);
     let score: number;
@@ -826,6 +932,7 @@ export class Engine {
     } catch {
       return;
     }
+    if (!this.isCurrent(run)) return;
     const updated = this.roots.store.updateFinding(f.id, { triage_score: Math.round(score * 10) / 10 });
     if (updated) this.roots.bus.emit("finding", updated);
     if (score < INVESTIGATE_AT) return;
@@ -867,6 +974,8 @@ export class Engine {
     if (!out?.cause) return undefined;
     const spanIds = resolveRefs(snap, out.evidence).length ? resolveRefs(snap, out.evidence) : f.evidence_span_ids;
     const grounding = await this.grounding(ev, `${out.cause}\nFix: ${out.fix ?? ""}`);
+    // The finding may have been deleted while either model call was in flight.
+    if (!this.roots.store.getFinding(f.id)) return undefined;
     const exp = this.roots.store.insertExplanation({
       target_type: "finding",
       target_id: f.id,
@@ -897,6 +1006,7 @@ export class Engine {
 
   /** The LLM writes a better note; it replaces the template only if both guard checks pass. */
   private async writeNote(run: LiveRun, f: Finding, template: Note): Promise<void> {
+    if (!this.isCurrent(run)) return;
     const snap = loadTrace(this.roots.store, run.traceId);
     const ev = this.findingEvidence(snap, f);
     let text: string | undefined;
@@ -933,6 +1043,7 @@ export class Engine {
       /* without the checks the template stays */
     }
     const checks = { unsupported, copied, model: model ?? null };
+    if (!this.isCurrent(run)) return;
     if (unsupported < 0.5 && copied < 0.5) {
       this.steering.replace(template.id, text, checks);
     } else {
@@ -979,15 +1090,21 @@ export class Engine {
       void shared.finally(() => this.workflowPlanning.delete(run.workflow));
     }
     run.planning = this.track(
-      run.traceId,
+      run,
       shared.then((plan) => {
         run.planning = undefined;
+        if (!this.isCurrent(run)) return;
+        const latest = loadTrace(this.roots.store, run.traceId);
+        if (!plan) {
+          // The run that started shared planning may have been deleted while the model answered.
+          this.ensurePlan(run, latest);
+          return;
+        }
         if (plan && run.plan !== plan) {
           run.plan = plan;
           this.roots.store.setRunPlan(run.traceId, plan.id);
         }
         // Catch up on spans that arrived while planning.
-        const latest = loadTrace(this.roots.store, run.traceId);
         this.scheduleQuestions(run, latest, latest.spans);
       }),
     ) as Promise<void>;
@@ -1005,8 +1122,10 @@ export class Engine {
   }
 
   private async plan(run: LiveRun, snap: TraceSnapshot, tools: string[]): Promise<void> {
+    if (!this.isCurrent(run)) return;
     run.used.plans++;
     if (!(await this.llm.isAvailable())) {
+      if (!this.isCurrent(run)) return;
       const cached = this.roots.store.latestPlan(run.workflow);
       if (cached && tools.every((t) => cached.tools.includes(t))) {
         run.plan = cached;
@@ -1042,6 +1161,7 @@ ${library}`;
     } catch (err) {
       log.warn(`planner failed, using default checks: ${(err as Error).message}`);
     }
+    if (!this.isCurrent(run)) return;
     const valid = (out?.checks ?? []).filter((c) => this.registry.get(c.id) && isQuestion(this.registry.get(c.id)!.check));
     const ids = [...new Set(valid.map((c) => c.id))].slice(0, 8);
     const params: Record<string, Record<string, string>> = {};
@@ -1177,13 +1297,14 @@ ${library}`;
   }
 
   private async handleEnd(run: LiveRun): Promise<void> {
+    if (!this.isCurrent(run)) return;
     if (run.endHandled) return;
     run.endHandled = true;
     // A hand-back bumps endPass while this pass is awaiting something: the pass was for the
     // callee's slice of the trace, so it stops rather than writing end-of-run state the next pass
     // would then skip.
     const pass = run.endPass;
-    const stale = () => run.endPass !== pass;
+    const stale = () => !this.isCurrent(run) || run.endPass !== pass;
     // Notes the agent never picked up can no longer help this run.
     for (const n of this.roots.store.notesForTrace(run.traceId, "pending")) {
       this.roots.store.updateNote(n.id, { status: "expired" });
@@ -1198,6 +1319,7 @@ ${library}`;
     this.applyRules(run, snap, true);
     // Final pass: end-only questions, and live questions with evidence they have not seen.
     for (const { check, params } of this.questionsFor(run)) {
+      if (stale()) return;
       if (check.scope === "span") {
         const queue = run.spanQueue.get(check.id) ?? [];
         for (const s of selectSpans(snap.spans, check.evidence?.spans)) {
@@ -1233,6 +1355,9 @@ ${library}`;
     run.deferred.push(...pending.slice(next));
     if (stale()) return;
     await this.summarize(run, snap, stale);
+    if (stale()) return;
+    run.snapshot = undefined;
+    run.snapshotBytes = 0;
     this.scheduleLiveRelease(run);
   }
 
@@ -1251,6 +1376,7 @@ ${library}`;
   }
 
   private async triageRun(run: LiveRun, snap: TraceSnapshot): Promise<void> {
+    if (!this.isCurrent(run)) return;
     if (run.used.investigations >= this.roots.config.budgets.investigationsPerRun) return;
     try {
       const ev = buildEvidence(snap, { fields: ["input", "output", "status", "error"], final_output: true, last: 10 });
@@ -1261,12 +1387,14 @@ ${library}`;
     } catch {
       return;
     }
+    if (!this.isCurrent(run)) return;
     run.used.investigations++;
     await this.explainRun(run.traceId);
   }
 
   /** Explains a whole run: likely cause, the spans that show it, and a fix. */
   async explainRun(traceId: string, opts: { force?: boolean; priority?: "interactive" | "low" } = {}): Promise<Explanation | undefined> {
+    const live = this.live.get(traceId);
     if (!opts.force) {
       const existing = this.roots.store.explanationFor("run", traceId);
       if (existing) return existing;
@@ -1290,6 +1418,7 @@ ${library}`;
     if (!out?.cause) return undefined;
     const spanIds = resolveRefs(snap, out.evidence);
     const grounding = await this.grounding(ev.text, `${out.cause}\nFix: ${out.fix ?? ""}`);
+    if ((live && !this.isCurrent(live)) || !this.roots.store.getRun(traceId)) return undefined;
     const exp = this.roots.store.insertExplanation({
       target_type: "run",
       target_id: traceId,
@@ -1413,6 +1542,16 @@ ${library}`;
   async recheck(traceId: string, opts: { resume?: boolean } = {}): Promise<void> {
     const row = this.roots.store.getRun(traceId);
     if (!row) return;
+    const previous = this.live.get(traceId);
+    // Startup recovery can race an already scheduled live end pass. Let that pass finish.
+    if (opts.resume && previous?.ended && !previous.endHandled) return;
+    if (previous) {
+      previous.cancelled = true;
+      clearTimeout(previous.debounce);
+      clearTimeout(previous.endTimer);
+      for (const fn of this.idleWaiters.get(traceId) ?? []) fn();
+      this.idleWaiters.delete(traceId);
+    }
     this.live.delete(traceId);
     const run = this.liveRun(traceId)!;
     run.ended = row.status !== "running";
@@ -1426,8 +1565,8 @@ ${library}`;
       };
     }
     const snap = loadTrace(this.roots.store, traceId);
-    await this.track(traceId, this.handleSpans(run, snap.spans.map((s) => s.id)));
-    if (run.ended) await this.track(traceId, this.handleEnd(run));
+    await this.track(run, this.handleSpans(run, snap.spans.map((s) => s.id)));
+    if (run.ended) await this.track(run, this.handleEnd(run));
   }
 }
 
