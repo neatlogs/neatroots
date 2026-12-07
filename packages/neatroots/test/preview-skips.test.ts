@@ -5,8 +5,7 @@ import type { QuestionCheck, RuleCheck } from "../src/checks/types.js";
 import { DecisionUnavailableError } from "../src/models/decision.js";
 import { makeRoots, mockLlm, type TestRoots } from "./helpers.js";
 
-// A preview used to report one number and no way to find out why: a run it could not judge looked
-// exactly like a run it judged and found clean.
+// A preview used to report one number and no reason: a run it could not judge looked like a clean one.
 
 const cleanup: (() => Promise<void>)[] = [];
 afterEach(async () => {
@@ -64,6 +63,8 @@ describe("a preview says which runs it could not judge", () => {
     expect(r.reasons).toEqual([{ trace_id: expect.any(String), reason: "no_evidence", detail: expect.stringMatching(/matched nothing/) }]);
     // The old reading: checked 1, no hits, indistinguishable from an honest negative.
     expect(r.total).toBe(1);
+    // Nothing stopped the preview early: the run just had nothing to read.
+    expect(r.truncated).toBe(false);
   });
 
   it("counts a run it really judged, and reports nothing skipped for it", async () => {
@@ -139,6 +140,7 @@ rule:
     expect(r.checked).toBe(0);
     expect(r.skipped).toMatchObject({ aborted: 1 });
     expect(r.reasons[0].detail).toMatch(/ran out of time/);
+    expect(r.truncated).toBe(true);
   });
 
   it("reports a cancellation that escapes the judge as aborted, not as a model error", async () => {
@@ -153,6 +155,7 @@ rule:
     expect(r.checked).toBe(0);
     expect(r.skipped).toMatchObject({ aborted: 1 });
     expect(r.reasons[0].reason).toBe("aborted");
+    expect(r.truncated).toBe(true);
   });
 
   it("reports a judge that rejects with something that isn't an Error as a model error", async () => {

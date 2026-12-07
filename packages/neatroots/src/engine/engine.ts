@@ -121,10 +121,7 @@ export interface PreviewSkip {
   detail?: string;
 }
 
-/**
- * What a preview found. `checked` counts the runs the check actually looked at, so a run it could
- * not judge is in `skipped` with a reason instead of reading as a clean run.
- */
+/** What a preview found: a run it could not judge is in `skipped` with a reason, not counted as clean. */
 export interface PreviewResult {
   checked: number;
   hits: PreviewHit[];
@@ -1406,8 +1403,7 @@ ${library}`;
       .slice(0, limit);
     const deadline = Date.now() + (opts.timeBudgetMs ?? 90_000);
     const hits: PreviewHit[] = [];
-    // What the loop already knows and used to throw away: a run it could not judge looked exactly
-    // like a run it judged and found clean, so "fires on 0 of 12" read as twelve honest negatives.
+    // A run it could not judge used to look like a clean one, so "fires on 0 of 12" read as twelve honest negatives.
     const skipped: Record<string, number> = {};
     const reasons: PreviewSkip[] = [];
     const notInScope = candidates.length - runs.length;
@@ -1424,8 +1420,7 @@ ${library}`;
       }
       const snap = loadTrace(this.roots.store, r.trace_id);
       if (isRule(check)) {
-        // A rule is deterministic: it ran on this run either way. A previewed check is a draft
-        // someone (or a coding agent) wrote, so its pattern is timed.
+        // A rule is deterministic so it ran on this run either way; its pattern is timed because a previewed check is a draft.
         const hit = evaluateRule(check, snap, true, undefined, true);
         checked++;
         if (hit && !hit.satisfied) hits.push({ trace_id: r.trace_id, probability: null, evidence_span_ids: hit.evidenceSpanIds, root_name: r.root_name });
@@ -1470,11 +1465,10 @@ ${library}`;
       checked,
       hits,
       total: runs.length,
-      truncated: checked < runs.length,
+      truncated: (skipped.aborted ?? 0) > 0,
       skipped,
       reasons,
-      // The live path takes a second look at every flag before raising it; the preview does not, so
-      // the rate here is an upper bound on what a live run would raise.
+      // The live path takes a second look at every flag and the preview does not, so the rate is an upper bound.
       second_look: false,
     };
   }
