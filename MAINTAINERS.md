@@ -4,16 +4,16 @@ neatroots is built and maintained by the Neatlogs team.
 
 | Role | People |
 | --- | --- |
-| Maintainer | [@akshay-neatlogs](https://github.com/akshay-neatlogs) |
-| Core team | [@harshk-neatlogs](https://github.com/harshk-neatlogs), [@taranum-neatlogs](https://github.com/taranum-neatlogs) |
+| Owner | [@akshay-neatlogs](https://github.com/akshay-neatlogs) |
+| Maintainers | [@harshk-neatlogs](https://github.com/harshk-neatlogs), [@taranum-neatlogs](https://github.com/taranum-neatlogs) |
 
-The maintainer decides what goes into neatroots and when it ships. The core team reviews and
-merges pull requests and triages issues, and their reviews speak for the project.
+The owner sets the roadmap and decides when a release ships. Maintainers review and merge pull
+requests, triage issues and decide on changes in their areas, and their reviews speak for the project.
 
 ## Areas
 
 Pull requests ask each area's owners for a review automatically ([.github/CODEOWNERS](.github/CODEOWNERS)).
-The maintainer co-owns every area.
+The owner co-owns every area.
 
 | Area | Owner |
 | --- | --- |
@@ -39,7 +39,7 @@ The maintainer co-owns every area.
 
 ## Triage
 
-Every new issue starts as `needs-triage`. The maintainer or the core team looks at it within a few
+Every new issue starts as `needs-triage`. A maintainer or the owner looks at it within a few
 days and labels it:
 
 | Label | Meaning |

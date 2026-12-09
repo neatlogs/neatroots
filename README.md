@@ -300,9 +300,8 @@ OpenTelemetry, MCP, publicly documented APIs, and openly licensed models. Issues
 are welcome: [CONTRIBUTING.md](CONTRIBUTING.md) says how, and [AGENTS.md](AGENTS.md) has the
 conventions. Report vulnerabilities privately, as [SECURITY.md](SECURITY.md) describes.
 
-neatroots is maintained by [@akshay-neatlogs](https://github.com/akshay-neatlogs), with
-[@harshk-neatlogs](https://github.com/harshk-neatlogs) and [@taranum-neatlogs](https://github.com/taranum-neatlogs)
-on the core team. [MAINTAINERS.md](MAINTAINERS.md) says how contributions are handled.
+neatroots is owned by [@akshay-neatlogs](https://github.com/akshay-neatlogs) and maintained by
+[@harshk-neatlogs](https://github.com/harshk-neatlogs) and [@taranum-neatlogs](https://github.com/taranum-neatlogs). [MAINTAINERS.md](MAINTAINERS.md) says how contributions are handled.
 
 ## License
 
