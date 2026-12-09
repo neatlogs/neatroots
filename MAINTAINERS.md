@@ -7,8 +7,9 @@ neatroots is built and maintained by the Neatlogs team.
 | Owner | [@akshay-neatlogs](https://github.com/akshay-neatlogs) |
 | Maintainers | [@harshk-neatlogs](https://github.com/harshk-neatlogs), [@taranum-neatlogs](https://github.com/taranum-neatlogs) |
 
-The owner sets the roadmap and decides when a release ships. Maintainers review and merge pull
-requests, triage issues and decide on changes in their areas, and their reviews speak for the project.
+The owner sets the direction and the roadmap. Maintainers review and merge pull requests, triage
+issues, decide on changes in their areas, and cut releases ([docs/releasing.md](docs/releasing.md));
+their reviews speak for the project.
 
 ## Areas
 
