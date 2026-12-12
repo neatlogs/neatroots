@@ -123,6 +123,18 @@ describe("local finding reviews", () => {
     expect(reviewQueue(st, { state: "stale" }).total).toBe(1);
   });
 
+  it("marks a review stale when another server sharing the store replaces a span", () => {
+    const { st, dir } = setup();
+    const other = trackedStore(dir);
+    const { finding, sp } = seed(st);
+    const version = reviewItem(st, finding.id)!.evidence_version;
+    saveReview(st, finding.id, version, judgment);
+    // Both stores opened at the same sequence, so this replacement reuses the first write's seq.
+    other.ingest([batch([{ ...sp, status: { code: 2, message: "changed" } }], "review-agent")]);
+    expect(reviewItem(st, finding.id)!.state).toBe("stale");
+    expect(saveReview(st, finding.id, version, judgment)).toBe("stale");
+  });
+
   it("uses project/check filters and stable keyset paging when review removes an earlier row", () => {
     const { st } = setup();
     const a = seed(st, "a", "a"); const b = seed(st, "a", "b"); seed(st, "b", "c");

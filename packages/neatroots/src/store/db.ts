@@ -640,7 +640,10 @@ export class Store {
     return !!row?.parent_span_id;
   }
 
-  /** Updates run aggregates; evidence counts every stored span, including completion markers. */
+  /**
+   * Updates run aggregates; evidence counts every stored span, including completion markers.
+   * evidence_seq always advances: another server sharing the store can reuse the same seq.
+   */
   private updateRun(
     span: OtlpSpan,
     view: SpanView,
@@ -672,7 +675,7 @@ export class Store {
       run = this.getRun(span.traceId)!;
     }
     const sets: string[] = ["updated_ms = @now", "last_span_ms = MAX(COALESCE(last_span_ms, 0), @end)",
-      "evidence_seq = @seq", "evidence_spans = evidence_spans + @newSpan"];
+      "evidence_seq = MAX(evidence_seq + 1, @seq)", "evidence_spans = evidence_spans + @newSpan"];
     const p: Record<string, unknown> = { now, end: row.end_ms, trace: span.traceId, seq: row.seq, newSpan: Number(!previous) };
     if (!run.started_ms || row.start_ms < run.started_ms) {
       sets.push("started_ms = @start");
