@@ -104,4 +104,18 @@ describe("OpenAI parse helpers", () => {
     const request = new SteeredRequest(Promise.resolve({ value: original }))._thenUnwrap(() => { throw error; });
     await expect(request).rejects.toBe(error);
   });
+
+  it("asResponse builds a Response from a plain-promise inner", async () => {
+    const data = { choices: [{ message: { content: "ok" } }] };
+    const request = new SteeredRequest(Promise.resolve({ value: Promise.resolve(data) }));
+    const response = await request.asResponse();
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual(data);
+  });
+
+  it("asResponse still delegates to an APIPromise inner", async () => {
+    const original = new Response("upstream", { status: 201 });
+    const request = new SteeredRequest(Promise.resolve({ value: { asResponse: async () => original } }));
+    await expect(request.asResponse()).resolves.toBe(original);
+  });
 });

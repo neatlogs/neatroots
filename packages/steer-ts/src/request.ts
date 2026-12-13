@@ -38,7 +38,17 @@ export class SteeredRequest extends Promise<unknown> {
   }
 
   asResponse(): Promise<Response> {
-    return this.request.then(({ value }) => (value as ResponseRequest).asResponse());
+    return this.request.then(async ({ value }) => {
+      const v = value as ResponseRequest;
+      // Same composition guard as _thenUnwrap and withResponse: a plain-promise inner (the
+      // documented neatlogs+steer double-wrap) has no APIPromise surface, so there is no
+      // upstream Response to hand back. Build one from the resolved data instead of throwing;
+      // the upstream status and headers are not recoverable from a plain promise.
+      if (v == null || typeof v.asResponse !== "function") {
+        return new Response(JSON.stringify(await (v as unknown)), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return v.asResponse();
+    });
   }
 
   withResponse(): Promise<unknown> {
