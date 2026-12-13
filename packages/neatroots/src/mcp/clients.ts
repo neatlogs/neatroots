@@ -160,7 +160,24 @@ export function serverCommand(): ServerCommand {
   const wrapper = process.env.NEATROOTS_WRAPPER;
   if (wrapper && fs.existsSync(wrapper)) return { command: wrapper, args: ["mcp"] };
   const cli = process.argv[1] ? fs.realpathSync(process.argv[1]) : "neatroots";
+  const fromSource = sourceCommand(cli);
+  if (fromSource) return fromSource;
   return { command: process.execPath, args: [cli, "mcp"] };
+}
+
+/**
+ * A checkout run from TypeScript source hands us `src/cli.ts`, and plain Node cannot load it:
+ * its `./x.js` imports have no JavaScript beside them. Prefer the package's own tsx, then a
+ * built dist, and give up so the caller keeps the old `node <entry>` command.
+ */
+function sourceCommand(cli: string): ServerCommand | undefined {
+  if (!/\.(?:[cm]?ts)$/.test(cli)) return undefined;
+  const pkg = path.dirname(path.dirname(cli));
+  const tsx = path.join(pkg, "node_modules", ".bin", process.platform === "win32" ? "tsx.cmd" : "tsx");
+  if (fs.existsSync(tsx)) return { command: tsx, args: [cli, "mcp"] };
+  const dist = path.join(pkg, "dist", "cli.js");
+  if (fs.existsSync(dist)) return { command: process.execPath, args: [dist, "mcp"] };
+  return undefined;
 }
 
 // ------------------------------------------------------------------ JSON
