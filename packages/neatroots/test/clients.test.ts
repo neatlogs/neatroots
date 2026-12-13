@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { clientStatus, connectClient, disconnectClient, findClient } from "../src/mcp/clients.js";
+import { clientStatus, connectClient, disconnectClient, findClient, serverCommand } from "../src/mcp/clients.js";
 import { scanToml } from "../src/mcp/toml-entry.js";
 
 const cmd = { command: "/opt/neatroots/bin/neatroots", args: ["mcp"] };
@@ -25,6 +25,56 @@ afterEach(() => {
 });
 
 const read = (p: string) => JSON.parse(fs.readFileSync(path.join(home, p), "utf8"));
+
+describe("the command handed to a coding agent", () => {
+  const savedArgv1 = process.argv[1];
+  const savedWrapper = process.env.NEATROOTS_WRAPPER;
+
+  afterEach(() => {
+    process.argv[1] = savedArgv1;
+    if (savedWrapper === undefined) delete process.env.NEATROOTS_WRAPPER;
+    else process.env.NEATROOTS_WRAPPER = savedWrapper;
+  });
+
+  function checkout(files: string[]): string {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "neatroots-src-"));
+    for (const f of files) {
+      const p = path.join(root, f);
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      fs.writeFileSync(p, "");
+    }
+    return root;
+  }
+
+  it("runs a TypeScript checkout through the package's own tsx, not plain node", () => {
+    delete process.env.NEATROOTS_WRAPPER;
+    const root = checkout(["packages/neatroots/src/cli.ts", "packages/neatroots/node_modules/.bin/tsx"]);
+    const entry = path.join(root, "packages/neatroots/src/cli.ts");
+    process.argv[1] = entry;
+    const cmd = serverCommand();
+    expect(cmd.args).toEqual([entry, "mcp"]);
+    expect(cmd.command).toBe(path.join(root, "packages/neatroots/node_modules/.bin/tsx"));
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it("falls back to a built dist when the checkout has no tsx", () => {
+    delete process.env.NEATROOTS_WRAPPER;
+    const root = checkout(["packages/neatroots/src/cli.ts", "packages/neatroots/dist/cli.js"]);
+    process.argv[1] = path.join(root, "packages/neatroots/src/cli.ts");
+    const cmd = serverCommand();
+    expect(cmd).toEqual({ command: process.execPath, args: [path.join(root, "packages/neatroots/dist/cli.js"), "mcp"] });
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it("keeps this node and this entry for an installed CLI", () => {
+    delete process.env.NEATROOTS_WRAPPER;
+    const root = checkout(["dist/cli.js"]);
+    const entry = path.join(root, "dist/cli.js");
+    process.argv[1] = entry;
+    expect(serverCommand()).toEqual({ command: process.execPath, args: [entry, "mcp"] });
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+});
 
 describe("coding-agent MCP setup", () => {
   it("adds to Cursor's mcp.json and keeps the servers already there", () => {
