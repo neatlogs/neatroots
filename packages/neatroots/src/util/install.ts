@@ -14,13 +14,24 @@ export function bundleDir(): string | undefined {
   return fs.existsSync(path.join(dir, ".neatroots-bundle")) && fs.existsSync(path.join(dir, "install.sh")) ? dir : undefined;
 }
 
-/** Release tags distinguish an RC from its final release, even at the same version and commit. */
+/** Normalize a tag or commit from `.neatroots-bundle`, ignoring blank or placeholder values. */
+function buildPart(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed && trimmed !== "unknown" ? trimmed : null;
+}
+
+/** Build identity from `.neatroots-bundle`: tag and commit when both exist, so RC-to-final and same-tag rebuilds both differ. */
 export function bundleBuild(dir: string | undefined): string | null {
   if (!dir) return null;
   try {
     const info = JSON.parse(fs.readFileSync(path.join(dir, ".neatroots-bundle"), "utf8"));
-    // Older bundles only recorded the commit.
-    for (const id of [info.tag, info.commit]) if (typeof id === "string" && id.trim() && id !== "unknown") return id;
+    if (!info || typeof info !== "object") return null;
+    const tag = buildPart(info.tag);
+    const commit = buildPart(info.commit);
+    if (tag && commit) return tag === commit ? tag : `${tag}@${commit}`;
+    // Older bundles only recorded the commit; tag-only metadata falls back to the tag.
+    return tag ?? commit;
   } catch {
     // Missing or unreadable metadata must not prevent starting or updating neatroots.
   }
