@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import type { Roots } from "../core.js";
-import { loadTrace, runGoal } from "../engine/trace.js";
+import { loadTrace, runGoal, turnRequest } from "../engine/trace.js";
 import { toBatches, type SpanNode } from "../ingest/build.js";
 import type { ChatMessage } from "../models/llm.js";
 import type { Plain } from "../otlp/types.js";
@@ -223,7 +223,7 @@ export class Replays {
     if (!target?.command && !target?.url) {
       throw new Error(`no way to re-run ${project ?? "this agent"} yet. Register one: neatroots rerun add ${project ?? "<project>"} "<command>" (or --url for an HTTP replay endpoint)`);
     }
-    const input = overrides.input ?? runGoal(t).user ?? runGoal(t).rootInput ?? "";
+    const input = overrides.input ?? turnRequest(t) ?? runGoal(t).rootInput ?? "";
     const r = this.create(traceId, null, "run", target.url ? "http" : "command", { ...overrides, input });
     const done = this.runAgent(r, project ?? "", target, input, overrides).catch((err) => this.finish(r, { state: "failed", error: (err as Error).message }));
     return { replay: r, done };
