@@ -2,7 +2,7 @@ import fs from "node:fs";
 import type { Hono } from "hono";
 import type { Roots } from "../core.js";
 import { loadTrace } from "../engine/trace.js";
-import { runGoal } from "../engine/trace.js";
+import { runGoal, turnRequest } from "../engine/trace.js";
 import { listCloudProjects, listCloudTraces, NO_CLOUD_TOKEN } from "../ingest/importers/neatlogs-cloud.js";
 import { cloudImportAuth, cloudImportBase, ImportError, parseTraceFile } from "../ingest/importers/index.js";
 import { deleteCloudToken, getCloudToken, setCloudToken } from "../relay/keychain.js";
@@ -197,7 +197,7 @@ export function mountExploreApi(app: Hono, roots: Roots): void {
       llm: { available: !!llm.active, where: llm.active, model: llm.active === "local" ? llm.local.model : (llm.external?.model ?? null) },
       run: target?.command || target?.url ? { via: target.url ? "http" : "command", command: target.command ?? null, url: target.url ?? null, cwd: target.cwd ?? null } : null,
       project: t.run.project,
-      default_input: runGoal(t).user ?? runGoal(t).rootInput ?? "",
+      default_input: turnRequest(t) ?? runGoal(t).rootInput ?? "",
       system: runGoal(t).system ?? null,
       replays: roots.replays.forRun(traceId),
     });
