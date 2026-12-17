@@ -33,4 +33,13 @@ test.describe("search", () => {
     await expect(page).toHaveURL(/#\/runs\/[0-9a-f]{32}\?view=trace&span=/);
     await expect(page.getByRole("dialog")).toBeVisible();
   });
+
+  test("has: handles any case and explains unrecognized values", async ({ page }) => {
+    await open(page, "search?q=has:PROBLEMS");
+    await expect(page.getByText(/\d+ runs?/).first()).toBeVisible();
+    await page.getByRole("textbox", { name: "Search runs" }).fill("has:nonsense");
+    await expect(page.getByText("Can't read that search")).toBeVisible();
+    await expect(page.getByText('has: takes problems or finding, not "nonsense"')).toBeVisible();
+    await expect(page.getByText(/\d+ runs?/)).toHaveCount(0);
+  });
 });
