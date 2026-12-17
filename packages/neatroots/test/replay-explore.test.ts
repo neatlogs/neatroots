@@ -67,6 +67,24 @@ describe("replay", () => {
     await expect(t.roots.replays.replayLlm(x.traceId, x.t1.spanId)).rejects.toThrow(/only LLM spans/);
   });
 
+  it("uses the current chat turn for replay options and whole-agent reruns", async () => {
+    t = await makeRoots({ noEngine: true, serve: true });
+    const traceId = hex(16);
+    const root = span({ traceId, name: "support", kind: "workflow" });
+    const call = span({ traceId, parent: root.spanId, name: "chat", kind: "llm", attrs: [
+      ...[ ["user", "Check order 1001"], ["assistant", "It shipped"], ["user", "Can I change the delivery date?"] ]
+        .flatMap(([role, content], i) => [s(`neatlogs.llm.input_messages.${i}.role`, role), s(`neatlogs.llm.input_messages.${i}.content`, content)]),
+    ] });
+    t.roots.ingest([batch([root, call], "support-agent")]);
+    const response = await fetch(`${t.url}/api/runs/${traceId}/replay-options`);
+    expect(response.status).toBe(200);
+    const options = await response.json();
+    t.roots.config.rerun["support-agent"] = { command: "node -e 0" };
+    const { replay, done } = t.roots.replays.startRun(traceId);
+    await done;
+    expect([options.default_input, replay.overrides.input]).toEqual(Array(2).fill("Can I change the delivery date?"));
+  }, 30_000);
+
   it("re-runs the agent through its registered command and links the run it sends", async () => {
     t = await makeRoots({ noEngine: true, serve: true });
     const x = seed(t);

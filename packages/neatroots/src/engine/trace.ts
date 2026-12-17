@@ -168,6 +168,19 @@ export function runGoal(t: TraceSnapshot): { system?: string; user?: string; roo
   return goal;
 }
 
+/** The latest user message in the run's first LLM call, rather than the conversation opener. */
+export function turnRequest(t: TraceSnapshot): string | undefined {
+  const firstLlm = t.spans.find((s) => s.kind === "LLM" && Array.isArray(s.input));
+  if (!Array.isArray(firstLlm?.input)) return undefined;
+  for (let i = firstLlm.input.length - 1; i >= 0; i--) {
+    const message = firstLlm.input[i];
+    if (!message || typeof message !== "object" || Array.isArray(message) || message.role !== "user") continue;
+    const content = textOf(message.content);
+    if (content?.trim()) return content;
+  }
+  return undefined;
+}
+
 function replyText(output: Plain | undefined): string | undefined {
   if (output === undefined || output === null) return undefined;
   if (Array.isArray(output)) {
