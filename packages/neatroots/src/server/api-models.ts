@@ -83,11 +83,13 @@ export function mountModelsApi(app: Hono, roots: Roots): void {
   });
 
   app.post("/api/llm/key", async (c) => {
-    const b = await body<{ provider?: string; key?: string }>(c);
+    const b = await body<{ provider?: string; key?: unknown }>(c);
     const p = providerById(b.provider ?? "");
     if (!p) return err(c, 400, "unknown provider");
-    if (!b.key || b.key.trim().length < 8) return err(c, 400, `paste the ${p.label} API key`);
-    const where = await setSecret(llmKeyName(p.id), b.key.trim());
+    // A non-string key threw in .trim() and answered 500 instead of the route's guidance.
+    const key = typeof b.key === "string" ? b.key.trim() : "";
+    if (key.length < 8) return err(c, 400, `paste the ${p.label} API key`);
+    const where = await setSecret(llmKeyName(p.id), key);
     roots.llm.resetKey();
     roots.decisions.reset();
     return c.json({ ok: true, stored_in: where });
@@ -150,9 +152,12 @@ export function mountModelsApi(app: Hono, roots: Roots): void {
   });
 
   app.post("/api/classifier/jev-key", async (c) => {
-    const b = await body<{ key?: string }>(c);
-    if (!b.key || b.key.length < 8) return err(c, 400, "paste the TypeSafe API key");
-    const where = await setSecret("jev-api-key", b.key.trim());
+    const b = await body<{ key?: unknown }>(c);
+    // Same as the other key routes: type first, then measure the trimmed value so a
+    // whitespace-only key cannot be stored as if it were a credential.
+    const key = typeof b.key === "string" ? b.key.trim() : "";
+    if (key.length < 8) return err(c, 400, "paste the TypeSafe API key");
+    const where = await setSecret("jev-api-key", key);
     roots.decisions.reset();
     return c.json({ ok: true, stored_in: where });
   });
