@@ -25,6 +25,33 @@ export function findUiDir(): string | undefined {
   return undefined;
 }
 
+/**
+ * Serves a path from the built UI, falling back to index.html for app routes.
+ *
+ * The immutable cache header belongs only to a file that really exists under
+ * assets/ (those names are content-hashed). The fallback answers with
+ * index.html, so deciding the header from the requested path instead of the
+ * served file marked a missing /assets/x.js as an immutable asset: the browser
+ * then cached the app shell for a year under a JS URL (#323).
+ */
+export function staticResponse(uiDir: string, reqPath: string): Response {
+  let rel = "";
+  try {
+    rel = decodeURIComponent(reqPath).replace(/^\/+/, "");
+  } catch {
+    // A malformed percent-escape is an unknown path, not a server error: the fallback below serves the app shell.
+  }
+  let file = path.join(uiDir, rel);
+  // Append path.sep before the prefix check so a sibling directory whose name starts
+  // with the same string as uiDir (e.g. ui-x/) cannot be reached via path traversal.
+  const served = !!rel && file.startsWith(uiDir + path.sep) && fs.existsSync(file) && !fs.statSync(file).isDirectory();
+  if (!served) file = path.join(uiDir, "index.html");
+  const ext = path.extname(file);
+  const headers: Record<string, string> = { "content-type": MIME[ext] ?? "application/octet-stream" };
+  if (served && rel.startsWith("assets/")) headers["cache-control"] = "public, max-age=31536000, immutable";
+  return new Response(fs.readFileSync(file), { headers });
+}
+
 const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
@@ -128,20 +155,7 @@ export function createApp(roots: Roots): Hono {
         `<!doctype html><title>neatroots</title><body style="font-family:system-ui;padding:2rem"><h1>neatroots is running</h1><p>The app UI is not built. Run <code>pnpm build</code> in the neatroots repo.</p><p>Collector: <code>POST /v1/traces</code></p></body>`,
       );
     }
-    let rel = "";
-    try {
-      rel = decodeURIComponent(c.req.path).replace(/^\/+/, "");
-    } catch {
-      // A malformed percent-escape is an unknown path, not a server error: the fallback below serves the app shell.
-    }
-    let file = path.join(uiDir, rel);
-    // Append path.sep before the prefix check so a sibling directory whose name starts
-    // with the same string as uiDir (e.g. ui-x/) cannot be reached via path traversal.
-    if (!file.startsWith(uiDir + path.sep) || !rel || !fs.existsSync(file) || fs.statSync(file).isDirectory()) file = path.join(uiDir, "index.html");
-    const ext = path.extname(file);
-    const headers: Record<string, string> = { "content-type": MIME[ext] ?? "application/octet-stream" };
-    if (rel.startsWith("assets/")) headers["cache-control"] = "public, max-age=31536000, immutable";
-    return new Response(fs.readFileSync(file), { headers });
+    return staticResponse(uiDir, c.req.path);
   });
   return app;
 }
