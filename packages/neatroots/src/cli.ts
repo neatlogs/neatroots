@@ -411,10 +411,14 @@ program
         }
         console.log(`\n${r.runs.length} run${r.runs.length === 1 ? "" : "s"}, ${failed.length} with findings, ${r.rules.length} rules`);
       }
-      process.exit(r.errors.length ? 2 : failed.length ? 1 : 0);
+      // Set the code instead of exiting: on a pipe stdout is written
+      // asynchronously, so process.exit() here drops everything past the
+      // first 64 KiB of a large --json result. Other commands already let
+      // the process end on its own this way.
+      process.exitCode = r.errors.length ? 2 : failed.length ? 1 : 0;
     } catch (e) {
       console.error(`✗ ${(e as Error).message}`);
-      process.exit(2);
+      process.exitCode = 2;
     }
   });
 
