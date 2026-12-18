@@ -219,11 +219,17 @@ export function mountExploreApi(app: Hono, roots: Roots): void {
   });
   app.post("/api/projects/:project/rerun", async (c) => {
     const project = c.req.param("project");
-    const b = await body<{ command?: string; cwd?: string; url?: string }>(c);
-    const command = b.command?.trim() || undefined;
-    const url = b.url?.trim() || undefined;
+    const b = await body<{ command?: unknown; cwd?: unknown; url?: unknown }>(c);
+    // Type-check each supplied field before .trim(): a runtime JSON number threw and
+    // answered 500. null and a missing field both mean "not set", which clears the target.
+    for (const field of ["command", "cwd", "url"] as const) {
+      const v = b[field];
+      if (v !== undefined && v !== null && typeof v !== "string") return err(c, 400, `${field} must be a string`);
+    }
+    const command = (b.command as string | null | undefined)?.trim() || undefined;
+    const url = (b.url as string | null | undefined)?.trim() || undefined;
     if (url && !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?\//.test(url)) return err(c, 400, "the replay endpoint must be on this machine (http://localhost:…/)");
-    const cwd = b.cwd?.trim() || undefined;
+    const cwd = (b.cwd as string | null | undefined)?.trim() || undefined;
     if (command && cwd && !(fs.existsSync(cwd) && fs.statSync(cwd).isDirectory())) return err(c, 400, `no such folder: ${cwd}`);
     if (!command && !url) delete roots.config.rerun[project];
     else roots.config.rerun[project] = { command, cwd, url };
