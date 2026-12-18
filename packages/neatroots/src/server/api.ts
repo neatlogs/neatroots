@@ -184,8 +184,11 @@ export function mountApi(app: Hono, roots: Roots): void {
   });
 
   app.post("/api/runs/:traceId/pin", async (c) => {
-    const b = await body<{ pinned?: boolean }>(c);
-    roots.store.setPinned(c.req.param("traceId"), b.pinned !== false);
+    const b = await body<{ pinned?: unknown }>(c);
+    // A runtime JSON string such as "false" is truthy, so accepting anything but a
+    // boolean here pinned a run when the caller meant to unpin it.
+    if (typeof b.pinned !== "boolean") return err(c, 400, "pinned must be true or false");
+    roots.store.setPinned(c.req.param("traceId"), b.pinned);
     return c.json({ ok: true });
   });
 
@@ -345,9 +348,12 @@ export function mountApi(app: Hono, roots: Roots): void {
   // --------------------------------------------------------------- cloud
 
   app.post("/api/cloud/key", async (c) => {
-    const b = await body<{ key?: string }>(c);
-    if (!b.key || b.key.length < 8) return err(c, 400, "paste the API key from app.neatlogs.com");
-    const where = await setCloudKey(b.key.trim());
+    const b = await body<{ key?: unknown }>(c);
+    // Check the type before .trim(): a non-string JSON value threw and answered 500,
+    // and the length check ran before trimming so whitespace-only keys passed it.
+    const key = typeof b.key === "string" ? b.key.trim() : "";
+    if (key.length < 8) return err(c, 400, "paste the API key from app.neatlogs.com");
+    const where = await setCloudKey(key);
     return c.json({ ok: true, stored_in: where });
   });
 
