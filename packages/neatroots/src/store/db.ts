@@ -393,6 +393,15 @@ const SEARCH_INDEX_VERSION = 2;
 export const RETENTION_LOW_WATER = 0.9;
 /** Runs a stepped retention sweep deletes per transaction, between turns of the event loop. */
 const RETENTION_DELETE_BATCH = 4;
+/** FTS5 pages a stepped retention sweep merges per step (sync sweeps keep the wider default). */
+const RETENTION_MERGE_PAGES = 16;
+/** Runs a stepped retention sweep sizes per step (sync sweeps keep the wider default). */
+const RETENTION_SIZE_CHUNK = 25;
+/**
+ * Lower WAL auto-checkpoint threshold during a stepped sweep so SQLite flushes smaller slices
+ * (~512 KiB) instead of waiting for the default 1,000 pages (~4 MiB) and stalling the event loop.
+ */
+const RETENTION_AUTO_CHECKPOINT = 128;
 
 /** Free text as an FTS5 query: each word quoted, so operators and punctuation match literally. */
 function ftsQuery(text: string): string {
@@ -1444,7 +1453,15 @@ export class Store {
    * is pinned while it works is kept. Resolves to 0 if the store is closed partway.
    */
   async sweepAsync(maxAgeDays: number, maxBytes: number, opts: { sliceMs?: number } = {}): Promise<number> {
-    return (await runStepsAsync(this.sweepSteps(maxAgeDays, maxBytes, RETENTION_DELETE_BATCH), () => this.db.open, opts.sliceMs)) ?? 0;
+    if (!this.db.open) return 0;
+    const prevAutockpt = this.db.pragma("wal_autocheckpoint", { simple: true }) as number;
+    const lowered = Number.isInteger(prevAutockpt) && prevAutockpt > RETENTION_AUTO_CHECKPOINT;
+    if (lowered) this.db.pragma(`wal_autocheckpoint = ${RETENTION_AUTO_CHECKPOINT}`);
+    try {
+      return (await runStepsAsync(this.sweepSteps(maxAgeDays, maxBytes, RETENTION_DELETE_BATCH), () => this.db.open, opts.sliceMs)) ?? 0;
+    } finally {
+      if (lowered && this.db.open) this.db.pragma(`wal_autocheckpoint = ${prevAutockpt}`);
+    }
   }
 
   private *sweepSteps(maxAgeDays: number, maxBytes: number, batch: number): Steps<number> {
@@ -1453,8 +1470,9 @@ export class Store {
     let logsRemoved = 0;
     const shas = new Set<string>();
     const self = this;
+    const stepped = Number.isFinite(batch);
     // Only a stepped sweep yields, so only it needs the guard against runs that changed meanwhile.
-    const notAfter = Number.isFinite(batch) ? startedMs : undefined;
+    const notAfter = stepped ? startedMs : undefined;
     function* remove(ids: string[]): Steps<void> {
       // Until the search index's run ids are filled in, every delete scans the whole index, so
       // delete in one go then rather than repeat that scan per batch.
@@ -1487,7 +1505,7 @@ export class Store {
     if (size > maxBytes) {
       // Deleting from the full-text index leaves "deleted" markers until it is compacted, so the
       // size can read high. Compact (once per sweep, and only when over the cap) before trusting it.
-      yield* compactSearchIndex(this.db);
+      yield* compactSearchIndex(this.db, stepped ? RETENTION_MERGE_PAGES : undefined);
       size = this.storedBytes();
     }
     if (size > maxBytes) {
@@ -1504,7 +1522,7 @@ export class Store {
     if (size > maxBytes) {
       // Trim the oldest unpinned runs down to a low-water mark below the cap, so a store sitting
       // at its cap isn't trimmed (and compacted) again on every hourly sweep.
-      const oldest = yield* oldestRunsCovering(this.db, this.blobs, this.searchIds.ready, size - maxBytes * RETENTION_LOW_WATER, size);
+      const oldest = yield* oldestRunsCovering(this.db, this.blobs, this.searchIds.ready, size - maxBytes * RETENTION_LOW_WATER, size, stepped ? RETENTION_SIZE_CHUNK : undefined);
       yield* remove(oldest);
     }
     // The size trim's payloads, checked against every span then (new ones included).
