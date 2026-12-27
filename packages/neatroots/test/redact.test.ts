@@ -303,6 +303,18 @@ describe("credential formats found by the 0.2.9 egress audit", () => {
     expect(credentials('{\\"client_secret\\": \\"s3cr3t-value\\"}')).toContain("[redacted:password]");
   });
 
+  it("redacts a password in a form body or a query string, not only in JSON", () => {
+    for (const t of [
+      "curl -d 'username=bob&password=hunter2' https://api.example.com/login",
+      "POST /login?user=bob&password=hunter2&remember=1",
+      "client_secret=s3cr3t-value&grant_type=client_credentials",
+      "pwd=hunter2",
+    ]) {
+      expect(credentials(t), t).toContain("[redacted:password]");
+      expect(credentials(t), t).not.toContain("hunter2");
+    }
+  });
+
   it("leaves ordinary text alone", () => {
     for (const t of ["the password field is required", '{"password_hint":"ask the admin"}', "release SG.1 notes", "AccountKey=short", "Bearer of bad news"]) {
       expect(all(t), t).toBe(t);

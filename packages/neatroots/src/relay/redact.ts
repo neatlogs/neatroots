@@ -48,6 +48,9 @@ export const BUILTIN_RULES: RedactionRule[] = [
   { kind: "aws_secret", re: /((?:aws_secret_access_key|secret_?access_?key|aws_session_token|session_?token)\\?["']?\s*[=:]\s*\\?["']?)[A-Za-z0-9/+=]{40,}/gi, keepPrefix: true },
   // A password or client secret given as a JSON field (the key names it, so any value counts).
   { kind: "password", re: /(\\?["'](?:password|passwd|pwd|client_secret|api_secret)\\?["']\s*:\s*\\?["'])[^"'\\\r\n]{4,}/gi, keepPrefix: true },
+  // The same keys in a form body or a query string ("curl -d 'user=bob&password=...'"), which
+  // the JSON rule above never reaches: a span's tool input is often that exact command line.
+  { kind: "password", re: /(\b(?:password|passwd|pwd|client_secret|api_secret)=)[^\s&"'#;,\\]{4,}/gi, keepPrefix: true },
   // Before email, which would otherwise take "password@host" as an address (and miss it for a dotless
   // host). ? and # can't appear unencoded in userinfo, so "host:443?email=a@b.com" is a port and a query.
   { kind: "url_password", re: /(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*:\/\/[^\s:/@]*:)[^\s@/?#]+(?=@)/gi, keepPrefix: true },
