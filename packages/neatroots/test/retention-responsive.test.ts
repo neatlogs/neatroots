@@ -189,9 +189,8 @@ it("waits for the search index's run ids, then sweeps as soon as they're filled 
   }
 });
 
-// #678: stepped retention sweeps exceeded the 300 ms event-loop budget on CI runners when SQLite's
-// default 1,000-page (~4 MiB) WAL auto-checkpoint fired synchronously mid-sweep, alongside 64-page
-// FTS5 merge steps and 100-run sizing chunks.
+// #678: stepped sweeps exceeded the 300 ms event-loop budget when SQLite's 1,000-page WAL
+// auto-checkpoint fired mid-sweep alongside 64-page FTS5 merges and 100-run sizing chunks.
 it("bounds WAL auto-checkpoint and step sizes during sweepAsync and restores the pragma", async () => {
   const st = trackedStore(path.join(home(), "data"));
   fill(st, 60);
@@ -245,7 +244,6 @@ it("bounds WAL auto-checkpoint and step sizes during sweepAsync and restores the
   expect(mergeBudgets.length).toBeGreaterThan(0);
   expect(Math.max(...mergeBudgets.map(Math.abs))).toBeLessThanOrEqual(16);
 
-  // Respect a caller-configured lower threshold (or 0 to disable auto-checkpointing).
   st.db.pragma("wal_autocheckpoint = 32");
   const seenLower: number[] = [];
   let lowerActive = true;
@@ -263,10 +261,48 @@ it("bounds WAL auto-checkpoint and step sizes during sweepAsync and restores the
   expect(seenLower.every((n) => n === 32)).toBe(true);
   expect(st.db.pragma("wal_autocheckpoint", { simple: true })).toBe(32);
 
-  // Disabled threshold (0) is also preserved, and a closed store returns 0 without throwing.
   st.db.pragma("wal_autocheckpoint = 0");
   await st.sweepAsync(999_999, 0, { sliceMs: 0 });
   expect(st.db.pragma("wal_autocheckpoint", { simple: true })).toBe(0);
   st.close();
   expect(await st.sweepAsync(999_999, cap)).toBe(0);
+});
+
+it("keeps wal_autocheckpoint lowered across overlapping sweeps and respects mid-sweep updates", async () => {
+  const st = trackedStore(path.join(home(), "data"));
+  const ids = fill(st, 60);
+  const cap = Math.floor(st.storedBytes() * 0.5);
+  const original = st.db.pragma("wal_autocheckpoint", { simple: true }) as number;
+  const now = Date.now();
+  const mark = st.db.prepare("UPDATE runs SET received_ms = ?, ended_ms = ? WHERE trace_id = ?");
+  for (const id of ids.slice(1)) mark.run(now, now, id);
+  mark.run(now - 10 * 86_400_000, now - 10 * 86_400_000, ids[0]);
+
+  const first = st.sweepAsync(1, Number.POSITIVE_INFINITY, { sliceMs: 0 });
+  const second = st.sweepAsync(999_999, cap, { sliceMs: 0 });
+  let secondDone = false;
+  void second.then(() => {
+    secondDone = true;
+  });
+  await first;
+  expect(secondDone).toBe(false);
+  expect(st.db.pragma("wal_autocheckpoint", { simple: true })).toBe(128);
+  await second;
+  expect(st.db.pragma("wal_autocheckpoint", { simple: true })).toBe(original);
+
+  fill(st, 40);
+  const midCap = Math.floor(st.storedBytes() * 0.5);
+  let updated = false;
+  const updater = setImmediate(() => {
+    if (!st.db.open) return;
+    updated = true;
+    st.db.pragma("wal_autocheckpoint = 500");
+  });
+  try {
+    await st.sweepAsync(999_999, midCap, { sliceMs: 0 });
+  } finally {
+    clearImmediate(updater);
+  }
+  expect(updated).toBe(true);
+  expect(st.db.pragma("wal_autocheckpoint", { simple: true })).toBe(500);
 });

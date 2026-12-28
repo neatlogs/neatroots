@@ -393,13 +393,14 @@ const SEARCH_INDEX_VERSION = 2;
 export const RETENTION_LOW_WATER = 0.9;
 /** Runs a stepped retention sweep deletes per transaction, between turns of the event loop. */
 const RETENTION_DELETE_BATCH = 4;
-/** FTS5 pages a stepped retention sweep merges per step (sync sweeps keep the wider default). */
+/** FTS5 pages merged per step in sweepAsync. */
 const RETENTION_MERGE_PAGES = 16;
-/** Runs a stepped retention sweep sizes per step (sync sweeps keep the wider default). */
+/** Runs sized per step in sweepAsync. */
 const RETENTION_SIZE_CHUNK = 25;
 /**
- * Lower WAL auto-checkpoint threshold during a stepped sweep so SQLite flushes smaller slices
- * (~512 KiB) instead of waiting for the default 1,000 pages (~4 MiB) and stalling the event loop.
+ * Temporary WAL auto-checkpoint threshold (~512 KiB) during sweepAsync, replacing SQLite's
+ * 1,000-page (~4 MiB) default to keep checkpoints off the event loop. Because this pragma is
+ * connection-wide, concurrent writes landing between sweep slices also checkpoint more often.
  */
 const RETENTION_AUTO_CHECKPOINT = 128;
 
@@ -431,6 +432,8 @@ export class Store {
   readonly blobs: BlobStore;
   private readonly searchIds: SearchIds;
   private seq = 0;
+  private activeSweeps = 0;
+  private prevAutockpt: number | undefined;
   readonly dir: string;
   readonly file: string;
 
@@ -1454,13 +1457,25 @@ export class Store {
    */
   async sweepAsync(maxAgeDays: number, maxBytes: number, opts: { sliceMs?: number } = {}): Promise<number> {
     if (!this.db.open) return 0;
-    const prevAutockpt = this.db.pragma("wal_autocheckpoint", { simple: true }) as number;
-    const lowered = Number.isInteger(prevAutockpt) && prevAutockpt > RETENTION_AUTO_CHECKPOINT;
-    if (lowered) this.db.pragma(`wal_autocheckpoint = ${RETENTION_AUTO_CHECKPOINT}`);
+    if (this.activeSweeps === 0) {
+      const prev = this.db.pragma("wal_autocheckpoint", { simple: true }) as number;
+      if (Number.isInteger(prev) && prev > RETENTION_AUTO_CHECKPOINT) {
+        this.db.pragma(`wal_autocheckpoint = ${RETENTION_AUTO_CHECKPOINT}`);
+        this.prevAutockpt = prev;
+      }
+    }
+    this.activeSweeps++;
     try {
       return (await runStepsAsync(this.sweepSteps(maxAgeDays, maxBytes, RETENTION_DELETE_BATCH), () => this.db.open, opts.sliceMs)) ?? 0;
     } finally {
-      if (lowered && this.db.open) this.db.pragma(`wal_autocheckpoint = ${prevAutockpt}`);
+      this.activeSweeps--;
+      if (this.activeSweeps === 0 && this.prevAutockpt !== undefined) {
+        const prev = this.prevAutockpt;
+        this.prevAutockpt = undefined;
+        if (this.db.open && this.db.pragma("wal_autocheckpoint", { simple: true }) === RETENTION_AUTO_CHECKPOINT) {
+          this.db.pragma(`wal_autocheckpoint = ${prev}`);
+        }
+      }
     }
   }
 
