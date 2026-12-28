@@ -351,8 +351,12 @@ function wrapMethod(
     if (rawDesc !== undefined) break;
     proto = Object.getPrototypeOf(proto);
   }
-  const original = rawDesc?.value as ((...a: unknown[]) => unknown) & { __neatroots?: boolean };
-  if (typeof original !== "function" || original.__neatroots) return;
+  type Method = ((...a: unknown[]) => unknown) & { __neatroots?: boolean };
+  // A method behind an accessor (or one only the Proxy knows) has no value here: read it normally.
+  const visible = owner[name] as Method | undefined;
+  const original = (rawDesc?.value ?? visible) as Method;
+  // Check the visible method too: a Proxy with a SET trap may keep our wrapper off the target.
+  if (typeof original !== "function" || original.__neatroots || visible?.__neatroots) return;
   const wrapped = function (this: unknown, ...args: unknown[]) {
     const request = (async () => {
       const o = replayOverrides();
@@ -370,7 +374,9 @@ function wrapMethod(
     return new SteeredRequest(request);
   } as typeof original;
   wrapped.__neatroots = true;
-  owner[name] = wrapped;
+  // Assigning to a getter without a setter throws, so define the method on the owner instead.
+  if (rawDesc?.get && !rawDesc.set) Object.defineProperty(owner, name, { value: wrapped, writable: true, configurable: true, enumerable: true });
+  else owner[name] = wrapped;
 }
 
 /** Wraps a method that builds a new client (`withOptions`) so the copy is wrapped too. */

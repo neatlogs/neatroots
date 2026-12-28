@@ -205,4 +205,36 @@ describe("neatroots-steer (ts)", () => {
     expect(callCount).toBe(1);
     expect((seenProto as any).messages[0].content).toContain("<neatroots-guidance>");
   });
+
+  it("wraps a method exposed through a getter", async () => {
+    notes.push(note());
+    let seen: any;
+    class Completions {
+      get create() {
+        return async (p: unknown) => ((seen = p), "ok");
+      }
+    }
+    const client = wrapOpenAI({ chat: { completions: new Completions() } });
+    expect(await (client.chat.completions as any).create({ model: "m", messages: [{ role: "user", content: "q" }] })).toBe("ok");
+    expect(seen.messages[0].content).toContain("<neatroots-guidance>");
+  });
+
+  it("wraps once when a Proxy with get and set traps keeps the wrapper off the target", async () => {
+    notes.push(note());
+    let seen: any;
+    const target: Record<string, unknown> = { create: async (p: unknown) => ((seen = p), "ok") };
+    const stored = new Map<PropertyKey, unknown>();
+    const completions: any = new Proxy(target, {
+      get: (t, prop, receiver) => (stored.has(prop) ? stored.get(prop) : Reflect.get(t, prop, receiver)),
+      set: (_t, prop, value) => (stored.set(prop, value), true),
+    });
+    wrapOpenAI({ chat: { completions } });
+    const once = completions.create;
+    wrapOpenAI({ chat: { completions } });
+    expect(completions.create).toBe(once);
+    claims.length = 0;
+    await completions.create({ model: "m", messages: [{ role: "user", content: "q" }] });
+    expect(claims).toHaveLength(1);
+    expect(seen.messages[0].content.split("<neatroots-guidance>")).toHaveLength(2);
+  });
 });
