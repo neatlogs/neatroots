@@ -345,10 +345,15 @@ export function buildView(span: OtlpSpan, resourceAttrs: KeyValue[]): SpanView {
       view.input = maybeJson(first(attrs, ["neatlogs.agent.input", ...genericIn, "ai.prompt"]));
       view.output = maybeJson(first(attrs, ["neatlogs.agent.output", ...genericOut, "ai.response.text"]));
       break;
-    case "RETRIEVER":
+    case "RETRIEVER": {
       view.input = maybeJson(first(attrs, ["neatlogs.retriever.query", ...genericIn]));
-      view.output = maybeJson(first(attrs, ["neatlogs.retriever.documents", ...genericOut])) ?? collectIndexed(attrs, "retrieval.documents");
+      // Our SDKs write documents as indexed attributes (`neatlogs.retriever.documents.{i}.content`);
+      // only dspy writes the serialized blob under the bare key, and OpenInference uses its own prefix.
+      const ours = collectIndexed(attrs, "neatlogs.retriever.documents");
+      view.output =
+        maybeJson(first(attrs, ["neatlogs.retriever.documents", ...genericOut])) ?? (ours.length ? ours : collectIndexed(attrs, "retrieval.documents"));
       break;
+    }
     case "EMBEDDING":
       view.input = maybeJson(first(attrs, ["neatlogs.embedding.text", ...genericIn]));
       view.output = maybeJson(first(attrs, genericOut));
