@@ -1472,6 +1472,7 @@ export class Store {
       if (this.activeSweeps === 0 && this.prevAutockpt !== undefined) {
         const prev = this.prevAutockpt;
         this.prevAutockpt = undefined;
+        // Skip restoring after a mid-sweep caller change (except writing 128 itself, which looks like ours).
         if (this.db.open && this.db.pragma("wal_autocheckpoint", { simple: true }) === RETENTION_AUTO_CHECKPOINT) {
           this.db.pragma(`wal_autocheckpoint = ${prev}`);
         }
