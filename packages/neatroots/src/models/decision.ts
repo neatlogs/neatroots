@@ -329,9 +329,11 @@ export class LlmDecisionBackend implements DecisionBackend {
         const chosen = labels.find((l) => l.toLowerCase() === said) ?? "";
         const stated = typeof parsed.confidence === "number" && parsed.confidence >= 0 && parsed.confidence <= 1 ? parsed.confidence : undefined;
         // When logprobs were expected (local LLM, askConfidence=false) but the response
-        // carried none, use 1.0 before shrinking so a confident answer can still cross
-        // flag_at: 0.8 (0.8 * 1.0 + 0.1 = 0.9). When confidence was asked for but not
-        // stated (hosted LLM without logprobs), keep the conservative 0.85 fallback.
+        // carried none, use 1.0 before shrinking so a "yes" can still cross flag_at: 0.8
+        // (0.8 * 1.0 + 0.1 = 0.9). That 0.9 is a fixed score, not a measured one: every
+        // answer on this path gets it, so flag_at does not tell sure answers from unsure
+        // ones here. When confidence was asked for but not stated (hosted LLM without
+        // logprobs), keep the conservative 0.85 fallback.
         const conf = stated ?? (askConfidence ? 0.85 : 1.0);
         // No readable answer (prose instead of JSON): the check fails rather than reading as 50/50,
         // which would count as "yes".
