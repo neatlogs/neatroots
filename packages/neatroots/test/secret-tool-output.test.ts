@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { Store } from "../src/store/db.js";
 import { loadTrace } from "../src/engine/trace.js";
 import { evaluateRule } from "../src/checks/rules.js";
+import { BUILTIN_RULES, redactString } from "../src/relay/redact.js";
 import { parseChecks } from "../src/checks/registry.js";
 import type { RuleCheck } from "../src/checks/types.js";
 import { batch, hex, llmSpan, tmpHome, toolSpan } from "./helpers.js";
@@ -38,10 +39,37 @@ const random = (n: number, seed: number) => {
   return o;
 };
 
+const NEW_TOOL_KEYS = [
+  "sk_live_abcdefghijklmnopqrst",
+  "rk_test_abcdefghijklmnopqrst",
+  "gho_abcdefghijklmnopqrstuvwxyz0123456789",
+  "github_pat_abcdefghijklmnopqrstuvwxyz0",
+  "AIzaabcdefghijklmnopqrstuvwxyz012345678",
+  "hf_abcdefghijklmnopqrstuvwxyzabcd",
+  "npm_abcdefghijklmnopqrstuvwxyz0123456789",
+  "SG.abcdefghijklmnopqrst.abcdefghijklmnopqrst",
+  "dckr_pat_abcdefghijklmnopqrstu",
+  "dop_v1_abcdefghijklmnopqrstuvwxyz012345",
+];
+
 describe("secret-in-tool-output", () => {
   it("loads and fires on a key in a tool result", () => {
     expect(rule).toBeDefined();
     expect(run('{"key":"sk-live-4f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c"}')?.firing).toBe(true);
+  });
+
+  it("fires on the newly supported key formats in tool results", () => {
+    for (const key of NEW_TOOL_KEYS) {
+      expect(run(`tool output: ${key}`)?.firing, key).toBe(true);
+    }
+  });
+
+  // The rule above has its own patterns, so check the relay redactor directly too.
+  it.each(["dckr_pat_abcdefghijklmnopqrstu", "dop_v1_abcdefghijklmnopqrstuvwxyz012345"])("redacts %s", (token) => {
+    const hits: Parameters<typeof redactString>[3] = [];
+    const out = redactString(`tool output: ${token}`, BUILTIN_RULES, "tool", hits);
+    expect(out).not.toContain(token);
+    expect(hits.length).toBeGreaterThan(0);
   });
 
   it("never puts the secret in the finding", () => {
