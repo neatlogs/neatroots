@@ -68,6 +68,11 @@ describe("composition with plain-promise inner wrapper", () => {
     expect(result.response).toBeUndefined();
   });
 
+  it.each([Promise.resolve({ answer: "yes" }), null, undefined])("asResponse rejects with a clear error when there is no SDK request (%s)", async (inner) => {
+    const request = new SteeredRequest(Promise.resolve({ value: inner }));
+    await expect(request.asResponse()).rejects.toThrow("asResponse() isn't available");
+  });
+
   it("chained _thenUnwrap still works when outer resolves through a plain-promise inner", async () => {
     const data = { score: 42 };
     const plainPromise = Promise.resolve(data);
