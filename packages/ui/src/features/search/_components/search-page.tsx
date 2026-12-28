@@ -13,6 +13,7 @@ import { api, type SearchRun } from "@/lib/api";
 import { dur, stamp } from "@/lib/format";
 import { go } from "@/lib/router";
 import { runGoal } from "../../runs/_libs/labels";
+import { hasToken, toggleToken } from "../_libs/token-filter";
 import { RunStatusIcon } from "../../runs/_components/run-status-icon";
 
 const QUICK: { token: string; label: string }[] = [
@@ -71,8 +72,8 @@ export function SearchPage({ query }: { query: URLSearchParams }) {
     enabled: dq.length > 0,
     placeholderData: keepPreviousData,
   });
-  const has = (t: string) => q.split(/\s+/).includes(t);
-  const toggle = (t: string) => setQ(has(t) ? q.split(/\s+/).filter((x) => x !== t).join(" ") : `${q.trim()} ${t}`.trim());
+  const has = (t: string) => hasToken(q, t);
+  const toggle = (t: string) => setQ(toggleToken(q, t));
 
   return (
     <ListPageLayout
