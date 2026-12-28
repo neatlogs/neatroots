@@ -185,7 +185,41 @@ function deriveKind(span: OtlpSpan, attrs: Attrs): SpanKind {
   );
 }
 
+/**
+ * Tool calls reach the view in three shapes: `{id, name, arguments}` from our own SDK and from the
+ * AI SDK parts, an index-keyed object from flat attributes (`collectIndexed` builds objects, not
+ * arrays), and OpenInference's `{tool_call: {id, function: {name, arguments}}}`. Readers in the UI
+ * and chat view expect an array of `{id, name, arguments}`, so anything else was dropped silently.
+ */
+function normalizeToolCalls(m: Plain): Plain {
+  if (!m || typeof m !== "object" || Array.isArray(m)) return m;
+  const msg = m as Record<string, Plain>;
+  const raw = msg.tool_calls;
+  if (!raw || typeof raw !== "object") return msg;
+  const list: Plain[] = Array.isArray(raw)
+    ? (raw as Plain[])
+    : Object.keys(raw)
+        .sort((a, b) => Number(a) - Number(b))
+        .map((k) => (raw as Record<string, Plain>)[k]);
+  msg.tool_calls = list.map((c) => {
+    const o = (c && typeof c === "object" && !Array.isArray(c) ? c : {}) as Record<string, Plain>;
+    const call = (o.tool_call && typeof o.tool_call === "object" ? o.tool_call : o) as Record<string, Plain>;
+    const fn = (call.function && typeof call.function === "object" ? call.function : call) as Record<string, Plain>;
+    return {
+      id: str(o.id ?? call.id) ?? null,
+      name: str(call.name ?? fn.name) ?? "tool",
+      arguments: maybeJson(call.arguments ?? fn.arguments) ?? null,
+    };
+  });
+  return msg;
+}
+
 function llmMessages(attrs: Attrs, dir: "input" | "output"): Plain | undefined {
+  const messages = rawLlmMessages(attrs, dir);
+  return Array.isArray(messages) ? messages.map((m) => normalizeToolCalls(m)) : messages;
+}
+
+function rawLlmMessages(attrs: Attrs, dir: "input" | "output"): Plain | undefined {
   const flat = collectIndexed(attrs, `neatlogs.llm.${dir}_messages`);
   if (flat.length) return flat;
   const oi = collectIndexed(attrs, `llm.${dir}_messages`).map((m) => (m.message as Record<string, Plain>) ?? m);
