@@ -393,6 +393,16 @@ const SEARCH_INDEX_VERSION = 2;
 export const RETENTION_LOW_WATER = 0.9;
 /** Runs a stepped retention sweep deletes per transaction, between turns of the event loop. */
 const RETENTION_DELETE_BATCH = 4;
+/** FTS5 pages merged per step in sweepAsync. */
+const RETENTION_MERGE_PAGES = 16;
+/** Runs sized per step in sweepAsync. */
+const RETENTION_SIZE_CHUNK = 25;
+/**
+ * Temporary WAL auto-checkpoint threshold (~512 KiB) during sweepAsync, replacing SQLite's
+ * 1,000-page (~4 MiB) default to keep checkpoints off the event loop. Because this pragma is
+ * connection-wide, concurrent writes landing between sweep slices also checkpoint more often.
+ */
+const RETENTION_AUTO_CHECKPOINT = 128;
 
 /** Free text as an FTS5 query: each word quoted, so operators and punctuation match literally. */
 function ftsQuery(text: string): string {
@@ -422,6 +432,8 @@ export class Store {
   readonly blobs: BlobStore;
   private readonly searchIds: SearchIds;
   private seq = 0;
+  private activeSweeps = 0;
+  private prevAutockpt: number | undefined;
   readonly dir: string;
   readonly file: string;
 
@@ -1444,7 +1456,28 @@ export class Store {
    * is pinned while it works is kept. Resolves to 0 if the store is closed partway.
    */
   async sweepAsync(maxAgeDays: number, maxBytes: number, opts: { sliceMs?: number } = {}): Promise<number> {
-    return (await runStepsAsync(this.sweepSteps(maxAgeDays, maxBytes, RETENTION_DELETE_BATCH), () => this.db.open, opts.sliceMs)) ?? 0;
+    if (!this.db.open) return 0;
+    if (this.activeSweeps === 0) {
+      const prev = this.db.pragma("wal_autocheckpoint", { simple: true }) as number;
+      if (Number.isInteger(prev) && prev > RETENTION_AUTO_CHECKPOINT) {
+        this.db.pragma(`wal_autocheckpoint = ${RETENTION_AUTO_CHECKPOINT}`);
+        this.prevAutockpt = prev;
+      }
+    }
+    this.activeSweeps++;
+    try {
+      return (await runStepsAsync(this.sweepSteps(maxAgeDays, maxBytes, RETENTION_DELETE_BATCH), () => this.db.open, opts.sliceMs)) ?? 0;
+    } finally {
+      this.activeSweeps--;
+      if (this.activeSweeps === 0 && this.prevAutockpt !== undefined) {
+        const prev = this.prevAutockpt;
+        this.prevAutockpt = undefined;
+        // Skip restoring after a mid-sweep caller change (except writing 128 itself, which looks like ours).
+        if (this.db.open && this.db.pragma("wal_autocheckpoint", { simple: true }) === RETENTION_AUTO_CHECKPOINT) {
+          this.db.pragma(`wal_autocheckpoint = ${prev}`);
+        }
+      }
+    }
   }
 
   private *sweepSteps(maxAgeDays: number, maxBytes: number, batch: number): Steps<number> {
@@ -1453,8 +1486,9 @@ export class Store {
     let logsRemoved = 0;
     const shas = new Set<string>();
     const self = this;
+    const stepped = Number.isFinite(batch);
     // Only a stepped sweep yields, so only it needs the guard against runs that changed meanwhile.
-    const notAfter = Number.isFinite(batch) ? startedMs : undefined;
+    const notAfter = stepped ? startedMs : undefined;
     function* remove(ids: string[]): Steps<void> {
       // Until the search index's run ids are filled in, every delete scans the whole index, so
       // delete in one go then rather than repeat that scan per batch.
@@ -1487,7 +1521,7 @@ export class Store {
     if (size > maxBytes) {
       // Deleting from the full-text index leaves "deleted" markers until it is compacted, so the
       // size can read high. Compact (once per sweep, and only when over the cap) before trusting it.
-      yield* compactSearchIndex(this.db);
+      yield* compactSearchIndex(this.db, stepped ? RETENTION_MERGE_PAGES : undefined);
       size = this.storedBytes();
     }
     if (size > maxBytes) {
@@ -1504,7 +1538,7 @@ export class Store {
     if (size > maxBytes) {
       // Trim the oldest unpinned runs down to a low-water mark below the cap, so a store sitting
       // at its cap isn't trimmed (and compacted) again on every hourly sweep.
-      const oldest = yield* oldestRunsCovering(this.db, this.blobs, this.searchIds.ready, size - maxBytes * RETENTION_LOW_WATER, size);
+      const oldest = yield* oldestRunsCovering(this.db, this.blobs, this.searchIds.ready, size - maxBytes * RETENTION_LOW_WATER, size, stepped ? RETENTION_SIZE_CHUNK : undefined);
       yield* remove(oldest);
     }
     // The size trim's payloads, checked against every span then (new ones included).

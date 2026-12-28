@@ -188,3 +188,121 @@ it("waits for the search index's run ids, then sweeps as soon as they're filled 
     await t.close();
   }
 });
+
+// #678: stepped sweeps exceeded the 300 ms event-loop budget when SQLite's 1,000-page WAL
+// auto-checkpoint fired mid-sweep alongside 64-page FTS5 merges and 100-run sizing chunks.
+it("bounds WAL auto-checkpoint and step sizes during sweepAsync and restores the pragma", async () => {
+  const st = trackedStore(path.join(home(), "data"));
+  fill(st, 60);
+  const cap = Math.floor(st.storedBytes() * 0.5);
+  const original = st.db.pragma("wal_autocheckpoint", { simple: true }) as number;
+  expect(original).toBeGreaterThan(128);
+
+  const seenAutockpt: number[] = [];
+  const mergeBudgets: number[] = [];
+  const sizeChunks: number[] = [];
+  const origPrepare = st.db.prepare.bind(st.db);
+  st.db.prepare = ((sql: string) => {
+    const stmt = origPrepare(sql);
+    if (sql.includes("VALUES('merge', ?)")) {
+      const origRun = stmt.run.bind(stmt);
+      stmt.run = (...args: unknown[]) => {
+        mergeBudgets.push(Number(args[0]));
+        return origRun(...args);
+      };
+    } else if (sql.includes("group_concat(s.blobs, '')")) {
+      const origAll = stmt.all.bind(stmt);
+      stmt.all = (...args: unknown[]) => {
+        sizeChunks.push((JSON.parse(String(args[0])) as string[]).length);
+        return origAll(...args);
+      };
+    }
+    return stmt;
+  }) as typeof st.db.prepare;
+
+  let active = true;
+  let timer = setImmediate(function sample() {
+    if (!active || !st.db.open) return;
+    seenAutockpt.push(st.db.pragma("wal_autocheckpoint", { simple: true }) as number);
+    timer = setImmediate(sample);
+  });
+  let removed = 0;
+  try {
+    removed = await st.sweepAsync(999_999, cap, { sliceMs: 0 });
+  } finally {
+    active = false;
+    clearImmediate(timer);
+    st.db.prepare = origPrepare;
+  }
+
+  expect(removed).toBeGreaterThan(0);
+  expect(seenAutockpt.length).toBeGreaterThan(0);
+  expect(seenAutockpt.every((n) => n === 128)).toBe(true);
+  expect(st.db.pragma("wal_autocheckpoint", { simple: true })).toBe(original);
+  expect(sizeChunks.length).toBeGreaterThan(1);
+  expect(Math.max(...sizeChunks)).toBeLessThanOrEqual(25);
+  expect(mergeBudgets.length).toBeGreaterThan(0);
+  expect(Math.max(...mergeBudgets.map(Math.abs))).toBeLessThanOrEqual(16);
+
+  st.db.pragma("wal_autocheckpoint = 32");
+  const seenLower: number[] = [];
+  let lowerActive = true;
+  let lowerTimer = setImmediate(function sample() {
+    if (!lowerActive || !st.db.open) return;
+    seenLower.push(st.db.pragma("wal_autocheckpoint", { simple: true }) as number);
+    lowerTimer = setImmediate(sample);
+  });
+  try {
+    await st.sweepAsync(999_999, 0, { sliceMs: 0 });
+  } finally {
+    lowerActive = false;
+    clearImmediate(lowerTimer);
+  }
+  expect(seenLower.every((n) => n === 32)).toBe(true);
+  expect(st.db.pragma("wal_autocheckpoint", { simple: true })).toBe(32);
+
+  st.db.pragma("wal_autocheckpoint = 0");
+  await st.sweepAsync(999_999, 0, { sliceMs: 0 });
+  expect(st.db.pragma("wal_autocheckpoint", { simple: true })).toBe(0);
+  st.close();
+  expect(await st.sweepAsync(999_999, cap)).toBe(0);
+});
+
+it("keeps wal_autocheckpoint lowered across overlapping sweeps and respects mid-sweep updates", async () => {
+  const st = trackedStore(path.join(home(), "data"));
+  const ids = fill(st, 60);
+  const cap = Math.floor(st.storedBytes() * 0.5);
+  const original = st.db.pragma("wal_autocheckpoint", { simple: true }) as number;
+  const now = Date.now();
+  const mark = st.db.prepare("UPDATE runs SET received_ms = ?, ended_ms = ? WHERE trace_id = ?");
+  for (const id of ids.slice(1)) mark.run(now, now, id);
+  mark.run(now - 10 * 86_400_000, now - 10 * 86_400_000, ids[0]);
+
+  const first = st.sweepAsync(1, Number.POSITIVE_INFINITY, { sliceMs: 0 });
+  const second = st.sweepAsync(999_999, cap, { sliceMs: 0 });
+  let secondDone = false;
+  void second.then(() => {
+    secondDone = true;
+  });
+  await first;
+  expect(secondDone).toBe(false);
+  expect(st.db.pragma("wal_autocheckpoint", { simple: true })).toBe(128);
+  await second;
+  expect(st.db.pragma("wal_autocheckpoint", { simple: true })).toBe(original);
+
+  fill(st, 40);
+  const midCap = Math.floor(st.storedBytes() * 0.5);
+  let updated = false;
+  const updater = setImmediate(() => {
+    if (!st.db.open) return;
+    updated = true;
+    st.db.pragma("wal_autocheckpoint = 500");
+  });
+  try {
+    await st.sweepAsync(999_999, midCap, { sliceMs: 0 });
+  } finally {
+    clearImmediate(updater);
+  }
+  expect(updated).toBe(true);
+  expect(st.db.pragma("wal_autocheckpoint", { simple: true })).toBe(500);
+});
