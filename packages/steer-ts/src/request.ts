@@ -36,14 +36,22 @@ export class SteeredRequest extends Promise<unknown> {
       const v = value as ResponseRequest;
       // When the inner value comes from a plain-promise wrapper (e.g. neatlogs.wrapOpenAI in
       // the documented neatlogs+steer double-wrap), it has no _thenUnwrap.  Apply the transform
-      // directly to the awaited value so parse() works through the composition.
+      // directly to the awaited value so parse() works through the composition.  The SDK's props
+      // (request options, response) aren't available on this path, so transform gets an empty object.
       if (v == null || typeof v._thenUnwrap !== "function") return { value: transform(await (v as unknown), {}) };
       return { value: v._thenUnwrap(transform) };
     }));
   }
 
   asResponse(): Promise<Response> {
-    return this.request.then(({ value }) => (value as ResponseRequest).asResponse());
+    return this.request.then(({ value }) => {
+      const v = value as ResponseRequest;
+      // A plain-promise wrapper has already parsed the response, so there is none to return.
+      if (v == null || typeof v.asResponse !== "function") {
+        throw new Error("asResponse() isn't available: the wrapped client returned a plain promise instead of an SDK request");
+      }
+      return v.asResponse();
+    });
   }
 
   withResponse(): Promise<unknown> {
