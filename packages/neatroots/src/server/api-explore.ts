@@ -7,6 +7,7 @@ import { listCloudProjects, listCloudTraces, NO_CLOUD_TOKEN } from "../ingest/im
 import { cloudImportAuth, cloudImportBase, ImportError, parseTraceFile } from "../ingest/importers/index.js";
 import { deleteCloudToken, getCloudToken, setCloudToken } from "../relay/keychain.js";
 import { buildChat } from "../semantics/chat-view.js";
+import { normalizeHas, searchTokens } from "../semantics/search-query.js";
 import { body, clampInt, err, isTraceIds } from "./util.js";
 import { runSummary } from "./api.js";
 import { bodyLimit } from "hono/body-limit";
@@ -31,15 +32,18 @@ const FILTERS = new Set(["project", "status", "kind", "tool", "model", "check", 
 export function parseSearch(q: string): { text: string; filters: Record<string, string> } {
   const filters: Record<string, string> = {};
   const words: string[] = [];
-  for (const m of q.matchAll(/(\w+):("([^"]*)"|\S+)|"([^"]*)"|(\S+)/g)) {
-    if (m[1] && FILTERS.has(m[1].toLowerCase())) filters[m[1].toLowerCase()] = m[3] ?? m[2];
-    else words.push(m[1] ? m[0] : (m[4] ?? m[5]));
+  for (const { filter, text } of searchTokens(q)) {
+    if (filter && FILTERS.has(filter.key)) filters[filter.key] = filter.value;
+    else words.push(text);
   }
   return { text: words.join(" ").trim(), filters };
 }
 
 /** The words people type for a run's status, mapped to what runs store. */
 const STATUS: Record<string, string> = { failed: "error", failing: "error", error: "error", errored: "error", ok: "ok", succeeded: "ok", success: "ok", passed: "ok", running: "running", interrupted: "interrupted" };
+
+/** What `has:` accepts, for the error message when a value cannot be read. */
+const HAS_FORMS = "problems or finding";
 
 function sinceMs(v: string | undefined): number | undefined {
   if (!v) return undefined;
@@ -72,6 +76,9 @@ export function mountExploreApi(app: Hono, roots: Roots): void {
     const limit = clampInt(c.req.query("limit"), 50, 1, 100);
     const offset = clampInt(c.req.query("offset"), 0, 0, Number.MAX_SAFE_INTEGER);
     const kind = filters.kind?.toUpperCase();
+    // Refuse an unreadable `has:` value instead of dropping the filter and returning every run.
+    const has = normalizeHas(filters.has);
+    if (filters.has !== undefined && has === undefined) return err(c, 400, `has: takes ${HAS_FORMS}, not "${filters.has}"`);
     // The store matches every filter and the text in SQL, so the total and the page cover all runs.
     const filter: RunFilter = {
       text: text || undefined,
@@ -79,7 +86,8 @@ export function mountExploreApi(app: Hono, roots: Roots): void {
       status: filters.status && (STATUS[filters.status.toLowerCase()] ?? filters.status),
       sessionId: filters.session,
       checkId: filters.check,
-      hasOpenFinding: filters.has === "problems",
+      hasOpenFinding: has === "problems" || undefined,
+      hasFinding: has === "finding" || undefined,
       sinceMs: sinceMs(filters.since),
       spanKind: kind,
       tool: filters.tool,
