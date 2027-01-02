@@ -42,4 +42,33 @@ test.describe("search", () => {
     await expect(page.getByText('has: takes problems or finding, not "nonsense"')).toBeVisible();
     await expect(page.getByText(/\d+ runs?/)).toHaveCount(0);
   });
+
+  test("the With problems chip removes problem aliases and preserves other search terms", async ({ page }) => {
+    const otherTerms = 'project:e2e-support "look  has:problem up" has:finding';
+    await open(page, `search?q=${encodeURIComponent(`${otherTerms} has:PROBLEMS`)}`);
+    const input = page.getByRole("textbox", { name: "Search runs" });
+    const chip = page.getByRole("button", { name: "With problems" });
+    await expect(chip).toHaveAttribute("aria-pressed", "true");
+    await chip.click();
+    await expect(input).toHaveValue(otherTerms);
+    await expect(chip).toHaveAttribute("aria-pressed", "false");
+
+    await input.fill(`${otherTerms} has:problem HAS:"Problems"`);
+    await expect(chip).toHaveAttribute("aria-pressed", "true");
+    await chip.click();
+    await expect(input).toHaveValue(otherTerms);
+    await chip.click();
+    await expect(input).toHaveValue(`${otherTerms} has:problems`);
+  });
+
+  test("an invalid bookmarked filter stays visible and can be corrected", async ({ page }) => {
+    await open(page, "search?q=has%3Aopen");
+    const input = page.getByRole("textbox", { name: "Search runs" });
+    await expect(page.getByText('has: takes problems or finding, not "open"')).toBeVisible();
+    await expect(page).toHaveURL(/q=has%3Aopen$/);
+    await expect(input).toHaveValue("has:open");
+    await input.fill("has:problems");
+    await expect(page.getByText(/\d+ runs?/).first()).toBeVisible();
+    await expect(page).toHaveURL(/q=has%3Aproblems$/);
+  });
 });

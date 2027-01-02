@@ -12,11 +12,13 @@ import { ToggleChip } from "@/components/ui/toggle-chip";
 import { api, ApiError, type SearchRun } from "@/lib/api";
 import { dur, stamp } from "@/lib/format";
 import { go } from "@/lib/router";
+import { normalizeHas, searchTokens } from "../../../../../neatroots/src/semantics/search-query.js";
 import { runGoal } from "../../runs/_libs/labels";
 import { RunStatusIcon } from "../../runs/_components/run-status-icon";
 
+const PROBLEMS_TOKEN = "has:problems";
 const QUICK: { token: string; label: string }[] = [
-  { token: "has:problems", label: "With problems" },
+  { token: PROBLEMS_TOKEN, label: "With problems" },
   { token: "status:failed", label: "Failed" },
   { token: "kind:llm", label: "LLM calls" },
   { token: "kind:tool", label: "Tool calls" },
@@ -72,8 +74,20 @@ export function SearchPage({ query }: { query: URLSearchParams }) {
     placeholderData: keepPreviousData,
     retry: (count, err) => !(err instanceof ApiError && err.status === 400) && count < 1,
   });
-  const has = (t: string) => q.split(/\s+/).includes(t);
-  const toggle = (t: string) => setQ(has(t) ? q.split(/\s+/).filter((x) => x !== t).join(" ") : `${q.trim()} ${t}`.trim());
+  const tokens = searchTokens(q);
+  const lastHas = tokens.findLast(({ filter }) => filter?.key === "has")?.filter;
+  const hasProblems = normalizeHas(lastHas?.value) === "problems";
+  const has = (token: string) => token === PROBLEMS_TOKEN ? hasProblems : tokens.some(({ raw }) => raw === token);
+  const toggle = (token: string) => {
+    if (!has(token)) {
+      setQ(`${q.trim()} ${token}`.trim());
+      return;
+    }
+    const remaining = tokens.filter(({ raw, filter }) => token === PROBLEMS_TOKEN
+      ? filter?.key !== "has" || normalizeHas(filter.value) !== "problems"
+      : raw !== token);
+    setQ(remaining.map(({ raw }) => raw).join(" "));
+  };
 
   return (
     <ListPageLayout
